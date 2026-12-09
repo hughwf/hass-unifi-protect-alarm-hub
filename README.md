@@ -64,8 +64,9 @@ continuing to publish the last thing it said.
 
 ## How updates work
 Updates follow the hub rather than a poll clock. The integration subscribes to
-the Protect devices WebSocket (`/subscribe/devices`) and acts on every alarm-hub
-message it sends.
+the Protect WebSocket and acts on every alarm-hub message it sends: the
+`/subscribe/updates` feed on Protect 7.4 and later, `/subscribe/devices` before
+that.
 
 **What those messages contain depends on the console.** The UP-AlarmHub-Kit
 firmware this has been captured against sends a *notification*: the hub's id and
