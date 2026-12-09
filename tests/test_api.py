@@ -419,8 +419,80 @@ async def test_subscribe_calls_back_only_for_linkstation_frames():
 
     assert len(frames) == 2
     url, kw = session.connect_calls[-1]
-    assert url.endswith("/v1/subscribe/devices")
+    assert url.endswith("/v1/subscribe/updates?modelKeys=linkStation")
     assert kw["headers"]["X-API-KEY"] == "key"
+
+
+async def test_subscribe_falls_back_to_the_devices_feed_before_7_4():
+    """A console without ``/subscribe/updates`` refuses it; the old feed still works."""
+    messages = [_text('{"item": {"modelKey": "linkstation"}}')]
+    session = _WSFakeSession(messages)
+    real_connect = session.ws_connect
+
+    def ws_connect(url, **kw):
+        if "/subscribe/updates" in url:
+            session.connect_calls.append((url, kw))
+            raise _handshake_error(404)
+        return real_connect(url, **kw)
+
+    session.ws_connect = ws_connect
+
+    frames = []
+    await _client(session).async_subscribe_devices(frames.append)
+
+    assert len(frames) == 1
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.connect_calls] == [
+        "updates?modelKeys=linkStation",
+        "devices",
+    ]
+
+
+async def test_subscribe_falls_back_when_the_updates_feed_closes_as_not_found():
+    """What 7.3.74 does: accept the upgrade, send one frame, close with 4404."""
+    session = _WSFakeSession([_text('{"item": {"modelKey": "linkstation"}}')])
+    real_connect = session.ws_connect
+
+    def ws_connect(url, **kw):
+        if "/subscribe/updates" in url:
+            session.connect_calls.append((url, kw))
+            return _FakeWS([_text('{"error": "not found"}')], close_code=4404)
+        return real_connect(url, **kw)
+
+    session.ws_connect = ws_connect
+    client = _client(session)
+
+    frames = []
+    await client.async_subscribe_devices(frames.append)
+    await client.async_subscribe_devices(frames.append)
+
+    assert len(frames) == 2
+    # The second connection does not ask for the missing feed again.
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.connect_calls] == [
+        "updates?modelKeys=linkStation",
+        "devices",
+        "devices",
+    ]
+
+
+async def test_a_restarting_console_does_not_lose_the_updates_feed():
+    """A 502 is not "no such feed": the next connection must ask for it again."""
+    session = _WSFakeSession([], exc=_handshake_error(502))
+    client = _client(session)
+
+    for _ in range(2):
+        with pytest.raises(AlarmHubConnectionError):
+            await client.async_subscribe_devices(lambda _f: None)
+
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.connect_calls] == [
+        "updates?modelKeys=linkStation",
+        "updates?modelKeys=linkStation",
+    ]
+
+
+async def test_a_4404_from_the_devices_feed_is_still_a_dropped_socket():
+    session = _WSFakeSession([], close_code=4404)
+    with pytest.raises(AlarmHubConnectionError, match="4404"):
+        await _client(session).async_subscribe_devices(lambda _f: None)
 
 
 async def test_subscribe_raises_on_error_frame():
@@ -713,6 +785,26 @@ async def test_each_model_key_is_logged_once_per_connection(caplog):
     assert caplog.text.count("first frame with modelKey='camera'") == 1
     assert caplog.text.count("first frame with modelKey='linkstation'") == 1
     assert caplog.text.count("first frame with modelKey=None") == 1
+
+
+async def test_each_non_text_frame_type_is_logged_once_per_connection(caplog):
+    """A socket that is up but yields no text must say what it did yield (#5)."""
+    session = _WSFakeSession(
+        [
+            _FakeMsg(aiohttp.WSMsgType.BINARY, b"\x01"),
+            _FakeMsg(aiohttp.WSMsgType.BINARY, b"\x02"),
+            _FakeMsg(aiohttp.WSMsgType.PING),
+        ]
+    )
+
+    with caplog.at_level(
+        logging.DEBUG, logger="custom_components.unifi_protect_alarm_hub.api"
+    ):
+        await _client(session).async_subscribe_devices(lambda _frame: None)
+
+    assert caplog.text.count("first BINARY frame on this connection") == 1
+    assert caplog.text.count("first PING frame on this connection") == 1
+    assert "first frame with modelKey" not in caplog.text
 
 
 async def test_a_snapshot_is_logged_for_the_same_reason(caplog):

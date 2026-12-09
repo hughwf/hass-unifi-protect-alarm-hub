@@ -30,6 +30,16 @@ _LOGGER = logging.getLogger(__name__)
 # modelKey of an Alarm Hub on the Protect devices WebSocket.
 _ALARM_HUB_MODEL_KEY = "linkstation"
 
+# WebSocket feeds, tried in this order. Protect 7.4 added ``/subscribe/updates``,
+# which sends the same messages for just the model keys asked for (the key is
+# spelled ``linkStation`` in the query, ``linkstation`` in the messages). On 7.4
+# the older all-device feed connects and then stays silent (#5). A console
+# before 7.4 does not have the new path, and the client falls back to the old
+# one. 7.3.74 does not refuse the upgrade for it: it accepts the socket, sends
+# one text frame and closes with this code.
+_WS_PATHS = ("/v1/subscribe/updates?modelKeys=linkStation", "/v1/subscribe/devices")
+_WS_CLOSE_NOT_FOUND = 4404
+
 # The console is on the LAN and these endpoints return small JSON documents, so
 # a healthy call lands in well under a second. aiohttp's default (total=300) is
 # a WAN-scale number and HA's shared session does not override it: a host that
@@ -152,6 +162,9 @@ class AlarmHubApiClient:
     ) -> None:
         self._base = f"https://{host}:{port}/proxy/protect/integration"
         self._headers = {"X-API-KEY": api_key}
+        # Set once this console has shown it lacks the 7.4 updates feed, so a
+        # reconnect goes straight to the feed that works.
+        self._updates_feed_missing = False
         self._session = session
 
     async def _request(
@@ -236,7 +249,7 @@ class AlarmHubApiClient:
     ) -> None:
         """Listen on the devices WebSocket, handing alarm-hub frames to a callback.
 
-        Opens ``/v1/subscribe/devices`` and consumes the (chatty, all-device)
+        Opens the first of ``_WS_PATHS`` the console accepts and consumes the
         text-JSON delta stream, calling ``on_alarm_hub_frame`` with the parsed
         frame for every ``linkstation`` message, and ``on_connected`` once the
         socket is up. Neither callback can end the subscription: both are run
@@ -248,18 +261,45 @@ class AlarmHubApiClient:
         reconnect loop can tell "this key is dead" from "the link broke, try
         again" — retrying a revoked key forever is the failure this prevents.
         """
-        url = f"{self._base}/v1/subscribe/devices"
+        paths = _WS_PATHS[1:] if self._updates_feed_missing else _WS_PATHS
         try:
-            async with (
-                asyncio.timeout(WS_CONNECT_TIMEOUT) as connect_deadline,
-                self._session.ws_connect(
-                    url, headers=self._headers, heartbeat=WS_HEARTBEAT
-                ) as ws,
-            ):
-                connect_deadline.reschedule(None)
-                if on_connected is not None:
-                    _isolate("connect", on_connected)
-                await self._read_frames(ws, on_alarm_hub_frame)
+            for path in paths:
+                last = path == paths[-1]
+                try:
+                    async with (
+                        asyncio.timeout(WS_CONNECT_TIMEOUT) as connect_deadline,
+                        self._session.ws_connect(
+                            f"{self._base}{path}",
+                            headers=self._headers,
+                            heartbeat=WS_HEARTBEAT,
+                        ) as ws,
+                    ):
+                        connect_deadline.reschedule(None)
+                        _LOGGER.debug("Devices WebSocket: subscribed to %s", path)
+                        if on_connected is not None:
+                            _isolate("connect", on_connected)
+                        try:
+                            await self._read_frames(ws, on_alarm_hub_frame)
+                        except AlarmHubConnectionError:
+                            if last or ws.close_code != _WS_CLOSE_NOT_FOUND:
+                                raise
+                            refusal = f"close code {ws.close_code}"
+                        else:
+                            return
+                except aiohttp.WSServerHandshakeError as err:
+                    # Only a 404 says the feed is absent. A 502 from a console
+                    # that is restarting must not downgrade a 7.4 console to
+                    # the silent feed for good.
+                    if err.status != 404 or last:
+                        raise
+                    refusal = f"status {err.status}"
+                self._updates_feed_missing = True
+                _LOGGER.debug(
+                    "Devices WebSocket: console does not serve %s (%s), using"
+                    " the older feed",
+                    path,
+                    refusal,
+                )
         except aiohttp.WSServerHandshakeError as err:
             if err.status in (401, 403):
                 raise AlarmHubAuthError(f"Auth failed ({err.status})") from err
@@ -281,6 +321,7 @@ class AlarmHubApiClient:
     ) -> None:
         """Drain the socket until it ends, raising unless the end was graceful."""
         seen_model_keys: set[str | None] = set()
+        seen_other_types: set[aiohttp.WSMsgType] = set()
         async for msg in ws:
             if msg.type == aiohttp.WSMsgType.TEXT:
                 if _LOGGER.isEnabledFor(logging.DEBUG):
@@ -323,6 +364,16 @@ class AlarmHubApiClient:
                 # yields them cannot spin this loop; the check below still
                 # decides whether the ending was graceful.
                 break
+            elif msg.type not in seen_other_types:
+                # Once per type per connection. A console that moved the stream
+                # off text JSON (a BINARY frame, say) would otherwise look
+                # exactly like one that sends nothing at all: a connected socket
+                # and no modelKey line ever (#5).
+                seen_other_types.add(msg.type)
+                _LOGGER.debug(
+                    "Devices WebSocket: first %s frame on this connection",
+                    msg.type.name,
+                )
         reason = ws_close_reason(ws.close_code, ws.exception())
         if reason is not None:
             raise AlarmHubConnectionError(reason)
