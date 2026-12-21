@@ -274,3 +274,42 @@ async def test_renaming_an_output_moves_the_friendly_name(hass):
         hass.states.get(SIREN).attributes["friendly_name"]
         == "Alarm Hub Kit Outdoor Sounder"
     )
+
+
+async def test_a_command_the_console_refuses_is_not_called_a_network_problem(hass):
+    console = _latent_console()
+    await setup_integration(hass, console)
+    console.trigger_error = AlarmHubConnectionError("HTTP 400 from /x", 400)
+
+    with pytest.raises(HomeAssistantError) as caught:
+        await _switch(hass, "turn_on")
+
+    assert "refused" in str(caught.value)
+    assert "Could not reach" not in str(caught.value)
+
+
+async def test_a_timed_output_is_read_again_just_after_it_should_drop(hass, freezer):
+    """Nothing reports the relay dropping by itself on every console."""
+    console = FakeConsole(hub_json())
+    output = next(iter(console.payloads[0]["alarmHub"]["output"].values()))
+    output["duration"] = 15000
+    await setup_integration(hass, console)
+    await _switch(hass, "turn_on")
+    await advance(hass, freezer, 12)  # past the 3 s and 10 s looks
+    polls = console.polls
+
+    await advance(hass, freezer, 4)  # 15.5 s after the command
+
+    assert console.polls == polls + 1
+
+
+async def test_an_output_timing_that_is_not_a_number_does_not_fail_the_command(hass):
+    """The relay has already switched; a TypeError here reads as it failing."""
+    console = FakeConsole(hub_json())
+    output = next(iter(console.payloads[0]["alarmHub"]["output"].values()))
+    output["duration"] = "15000"
+    await setup_integration(hass, console)
+
+    await _switch(hass, "turn_on")
+
+    assert hass.states.get(SIREN).state == STATE_ON

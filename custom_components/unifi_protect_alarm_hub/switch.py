@@ -29,8 +29,8 @@ from .models import AlarmHub, OutputChannel
 # fires is what settles the question: the debouncer runs it at once when nothing
 # is pending and at worst one cooldown later, so this is exactly long enough for
 # that answer to arrive, and no longer. It is deliberately *not* tied to the
-# poll interval -- with the socket down the next reconciling poll is five
-# minutes away, and five minutes is not a length of time a switch may claim a
+# poll interval -- with the socket down the next reconciling poll is half a
+# minute away, and that is not a length of time a switch may claim a
 # siren is running on the strength of a command nobody confirmed.
 OPTIMISTIC_WINDOW = float(REQUEST_REFRESH_DEFAULT_COOLDOWN)
 
@@ -184,7 +184,7 @@ class OutputSwitch(AlarmHubBaseEntity, SwitchEntity):
         The refresh is what usually ends it: it is the request that fetches what
         the relay actually did, and without it a hub that took the command would
         keep rendering from the pre-command snapshot until the next scheduled
-        poll, up to five minutes later.
+        poll, up to half a minute later.
 
         API errors become HomeAssistantError so the service call says something
         the user can act on, and nothing is claimed for a command that never
@@ -204,6 +204,13 @@ class OutputSwitch(AlarmHubBaseEntity, SwitchEntity):
                 f" ({err}); reconfigure the integration with a valid key"
             ) from err
         except AlarmHubConnectionError as err:
+            if err.status is not None and 400 <= err.status < 500:
+                # The console answered, and said no: not a network problem.
+                raise HomeAssistantError(
+                    f"UniFi Protect refused to switch {self.entity_id} ({err});"
+                    " check the output is enabled and how alarms are managed"
+                    " in Protect"
+                ) from err
             raise HomeAssistantError(
                 f"Could not reach UniFi Protect to switch {self.entity_id}: {err}"
             ) from err
@@ -214,6 +221,18 @@ class OutputSwitch(AlarmHubBaseEntity, SwitchEntity):
         )
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
+        # No event reports a relay on every console, and the refresh above can
+        # land before the relay has moved: look again once it has.
+        self.coordinator.async_schedule_followups()
+        output = self._output
+        timing = (output.delay or 0, output.duration) if output else ()
+        if enable and timing and all(type(ms) in (int, float) for ms in timing):
+            # A timed output drops by itself, and no event says so on every
+            # console: look just after it should have. Milliseconds, and
+            # whatever the JSON held, so anything but a number is left alone.
+            runs = sum(timing) / 1000
+            if 0 < runs <= 3600:
+                self.coordinator.async_schedule_followups((runs + 0.5,))
 
     async def async_will_remove_from_hass(self) -> None:
         """Drop the deadline with the entity, as the base does with its own timer."""

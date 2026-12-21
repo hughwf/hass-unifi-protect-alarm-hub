@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import pytest
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.unifi_protect_alarm_hub.const import DOMAIN
+from custom_components.unifi_protect_alarm_hub.const import DOMAIN, SCAN_INTERVAL
 from platform_common import (  # noqa: F401  (unload_entries is an autouse fixture)
     MAC,
     FakeConsole,
+    advance,
     entity_ids,
     hub_frame,
     hub_json,
@@ -414,3 +416,25 @@ async def test_re_typing_a_zone_moves_its_device_class(hass):
         ]
         == "motion"
     )
+
+
+async def test_a_zone_says_whether_protect_has_it_enabled(hass):
+    console = FakeConsole(hub_json())
+    await setup_integration(hass, console)
+    zone = next(
+        state
+        for state in hass.states.async_all("binary_sensor")
+        if "input_type" in state.attributes
+    )
+    assert zone.attributes["enabled"] == "on"
+
+
+async def test_renaming_the_hub_in_protect_renames_its_device(hass, freezer):
+    console = FakeConsole(hub_json())
+    await setup_integration(hass, console)
+    console.payloads[0]["name"] = "Barn Hub"
+
+    await advance(hass, freezer, SCAN_INTERVAL.total_seconds() + 1)
+
+    names = [d.name for d in dr.async_get(hass).devices.values()]
+    assert names == ["Barn Hub"]

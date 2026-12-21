@@ -8,9 +8,11 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import AlarmHubConfigEntry, logic
+from .const import DOMAIN
 from .coordinator import AlarmHubCoordinator
 from .entity import (
     AlarmHubBaseEntity,
@@ -46,7 +48,7 @@ async def async_setup_entry(
             entities.append(
                 ZoneFaultBinarySensor(coordinator, devices, hub_id, zone_id)
             )
-        if hub.alarm_hub_cover is not None:
+        if hub.alarm_hub_cover is not None or hub.alarm_hub_device_tamper is not None:
             entities.append(TamperBinarySensor(coordinator, devices, hub_id))
         if hub.alarm_hub_battery is not None:
             entities.append(BatteryConnectionBinarySensor(coordinator, devices, hub_id))
@@ -138,6 +140,9 @@ class ZoneBinarySensor(_ZoneBase):
             "input_type": zone.input_type,
             "last_triggered_at": zone.last_triggered_at,
             "camera_id": zone.camera_id,
+            # ``off`` is a zone switched off in Protect: it takes no part in
+            # an alarm there, whatever its contact reads here.
+            "enabled": zone.enable,
         }
 
 
@@ -179,7 +184,9 @@ class TamperBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         hub = self.hub
-        return logic.cover_is_on(hub.alarm_hub_cover) if hub else None
+        if hub is None:
+            return None
+        return logic.tamper_is_on(hub.alarm_hub_cover, hub.alarm_hub_device_tamper)
 
 
 class ArmedBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
@@ -218,6 +225,18 @@ class ConnectivityBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         hub = self.hub
         return logic.hub_is_connected(hub) if hub else None
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Carry a hub renamed in Protect to its device (one entity per hub does)."""
+        hub = self.hub
+        if hub is not None and hub.name:
+            registry = dr.async_get(self.hass)
+            device = registry.async_get_device(identifiers={(DOMAIN, self._device_id)})
+            name = logic.hub_device_name(hub, self._device_id)
+            if device is not None and device.name != name:
+                registry.async_update_device(device.id, name=name)
+        super()._handle_coordinator_update()
 
 
 class BatteryConnectionBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):

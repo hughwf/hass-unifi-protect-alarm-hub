@@ -44,7 +44,7 @@ from platform_common import (  # noqa: F401  (unload_entries is an autouse fixtu
 )
 
 GARAGE = "binary_sensor.alarm_hub_kit_garage_entry"
-WINDOW = SCAN_INTERVAL.total_seconds()
+WINDOW = 2 * SCAN_INTERVAL.total_seconds()
 
 # The mac a console reports for a hub whose own is not populated yet. Two hubs
 # mid-adoption carry it at once, and it is a perfectly usable-looking string.
@@ -131,12 +131,14 @@ async def test_a_pushed_alarm_is_visible_while_rest_polling_is_failing(hass, fre
     await setup_integration(hass, console)
     console.rest_error = AlarmHubConnectionError("no route")
 
-    for _ in range(2):  # two failed polls, ten minutes of console outage
-        await failed_poll(hass, freezer)
-        # A failed poll is a notification, not a delivery. Counting it as one
-        # would let every entity coast for a further window on the strength of
-        # the REST failure itself.
-        assert hass.states.get(GARAGE).state == STATE_UNAVAILABLE
+    # One failed poll is ridden out: at a 30-second interval a single timeout
+    # must not blink every zone out and fire the automations watching them.
+    await failed_poll(hass, freezer)
+    assert hass.states.get(GARAGE).state == STATE_OFF
+    # A second is an outage. A failed poll is a notification, not a delivery:
+    # counting it as one would let every entity coast on the failure itself.
+    await failed_poll(hass, freezer)
+    assert hass.states.get(GARAGE).state == STATE_UNAVAILABLE
 
     console.push(zone_frame("alarm"))
     await hass.async_block_till_done()

@@ -41,12 +41,13 @@ from .models import AlarmHub
 
 _LOGGER = logging.getLogger(__name__)
 
-# How long a delivered update stands in for a successful poll: the poll interval
-# itself. Any longer and a push would hold entities available past the point a
-# working poll would already have refreshed them -- the stale-but-available state
-# the coordinator stopped writing ``last_update_success`` to avoid. Any shorter
-# and an ordinary REST hiccup would blink every entity out between pushes.
-PUSH_FRESHNESS_WINDOW = SCAN_INTERVAL.total_seconds()
+# How long a delivered update stands in for a successful poll: two poll
+# intervals. Much longer and a push would hold entities available well past the
+# point a working poll would have refreshed them -- the stale-but-available
+# state the coordinator stopped writing ``last_update_success`` to avoid. Any
+# shorter and a single failed poll would blink every entity out, and at a
+# 30-second interval that is often enough to fire the automations watching them.
+PUSH_FRESHNESS_WINDOW = 2 * SCAN_INTERVAL.total_seconds()
 
 # The config-entry states in which a platform may still be handed new entities.
 #
