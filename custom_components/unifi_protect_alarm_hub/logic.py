@@ -212,18 +212,19 @@ def cover_is_on(cover: Cover | None) -> bool | None:
     return cover.status == "open"
 
 
-def tamper_is_on(cover: Cover | None, device_tamper: str | None) -> bool | None:
-    """Whether the hub is tampered with: the console says so, or the cover is open.
+def tamper_alert_is_on(status: str | None) -> bool | None:
+    """Whether the console holds a tamper alert for the hub.
 
-    Either is enough. A real hub was seen reporting ``tampered`` with its cover
-    closed, and showing that as "Clear" is the reassurance nobody should get.
+    Not the cover switch. The console raises ``tampered`` when the cover opens
+    and keeps it after the cover is shut again, until the alert is cleared in
+    Protect, so the two disagree for as long as nobody has cleared it.
+
+    No status at all is no alert: a hub that has never raised one reports
+    null. A string that is neither documented value is unknown.
     """
-    if device_tamper == "tampered":
-        return True
-    covered = cover_is_on(cover)
-    if covered is None and device_tamper == "restored":
+    if status is None or status == "restored":
         return False
-    return covered
+    return True if status == "tampered" else None
 
 
 def battery_connected_is_on(battery: Battery | None) -> bool | None:

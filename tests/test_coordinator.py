@@ -590,7 +590,7 @@ async def test_a_frame_with_no_state_in_it_costs_one_read_per_cooldown(hass, con
     hardware settled it the other way round: a UP-AlarmHub-Kit reports a door
     with a frame just as empty (see ``_notification``), so there is nothing left
     to tell the two apart by, and guessing "housekeeping" is how every event the
-    console has ended up on the five-minute poll. What keeps housekeeping cheap
+    console has ended up waiting for the poll. What keeps housekeeping cheap
     now is the cooldown rather than a guess.
     """
     housekeeping = {
@@ -968,7 +968,7 @@ async def test_a_notification_is_not_held_by_the_standing_condition_throttle(
     every frame it ever sends, and the five-minute throttle is what stops that
     costing a snapshot each time. A door opening is the opposite kind of thing —
     it happens once and the answer expires — so queueing it behind that clock
-    would put real events up to five minutes late whenever an unrelated console
+    would put real events a whole poll late whenever an unrelated console
     quirk happened to be holding it.
     """
     coord = await console.coordinator()
@@ -1476,7 +1476,7 @@ async def test_the_pending_delta_buffer_is_bounded_and_overflow_forces_a_resync(
 
     Overflow is not free, though: the evicted frame is an edge nobody will
     re-report, and the reply about to be published predates it, so the cache
-    silently goes wrong until a poll up to five minutes away. The request that
+    silently goes wrong until the next poll. The request that
     lost it has to follow itself with a snapshot instead.
     """
     gate = asyncio.Event()
@@ -1739,8 +1739,8 @@ async def test_a_hub_added_or_removed_still_resyncs_at_once(
 ):
     """Rare, discrete events must not queue behind the standing-condition clock.
 
-    One snapshot settles them, and a newly adopted hub showing up in ten seconds
-    rather than five minutes is what someone is standing there waiting for.
+    One snapshot settles them, and a newly adopted hub showing up at once
+    rather than on the next poll is what someone is standing there waiting for.
     """
     coordinator._on_ws_frame(_frame(6, "alarm", hub_id="second-linkstation"))
     await hass.async_block_till_done()
@@ -2071,6 +2071,32 @@ async def test_an_event_naming_something_else_still_reads_the_hubs(hass, console
     coord._on_hub_event(_hub_event("camera1"))
     await console.advance(30.0)
 
+    assert _starts(console, t0) == [0.0, 3.0, 10.0]
+    await coord.async_shutdown()
+
+
+async def test_an_event_for_an_input_the_hub_does_not_list_mints_no_zone(hass, console):
+    """Its delta would create a zone from a status alone, and entities stay.
+
+    Nothing captured numbers an input the hub does not list, but a console that
+    did would leave a "Zone N" entity behind for good. The hub is read instead.
+    """
+    coord = await console.coordinator()
+    t0 = hass.loop.time()
+    frame = _frame(99, "alarm")
+    frame["event"] = {
+        "id": "e1",
+        "new": True,
+        "type": "alarmHubEntryOpened",
+        "hub_id": "ah1",
+        "input": 99,
+        "status": "alarm",
+    }
+
+    coord._on_hub_event(frame)
+    await console.advance(30.0)
+
+    assert 99 not in coord.data["ah1"].alarm_hub_inputs
     assert _starts(console, t0) == [0.0, 3.0, 10.0]
     await coord.async_shutdown()
 

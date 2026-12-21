@@ -868,16 +868,13 @@ def test_an_alarm_hub_event_carries_what_the_console_said_for_the_bus():
     assert alarm_hub_event_frame(_HUB_EVENT_CLOSED_UPDATE)["event"]["new"] is False
 
 
-@pytest.mark.parametrize(
-    ("raw", "status"), [(_HUB_EVENT, "alarm"), (_HUB_EVENT_CLOSED_UPDATE, "normal")]
-)
-def test_an_alarm_hub_event_becomes_a_delta_for_its_input(raw, status):
-    assert _routed(alarm_hub_event_frame(raw)) == {
+def test_a_new_alarm_hub_event_becomes_a_delta_for_its_input():
+    assert _routed(alarm_hub_event_frame(_HUB_EVENT)) == {
         "type": "update",
         "item": {
             "id": "hub1",
             "modelKey": "linkstation",
-            "alarmHub": {"input": {"3": {"status": status}}},
+            "alarmHub": {"input": {"3": {"status": "alarm"}}},
         },
     }
 
@@ -885,6 +882,9 @@ def test_an_alarm_hub_event_becomes_a_delta_for_its_input(raw, status):
 @pytest.mark.parametrize(
     "raw",
     [
+        # An update to an event already delivered: its status is old news by
+        # now, and applying it again would re-trip an input that has moved on.
+        _HUB_EVENT_CLOSED_UPDATE,
         _HUB_EVENT_LINKED_CAMERA,
         _HUB_EVENT_BAD_DEVICE_ID,
         _HUB_EVENT_BAD_DEVICE_ID.replace("null", '""'),

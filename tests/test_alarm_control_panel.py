@@ -249,7 +249,7 @@ async def test_an_arm_that_never_took_effect_stops_waiting(hass, freezer):
 
 async def test_an_arm_the_hub_reports_late_is_seen_without_a_push(hass, freezer):
     """Arming sends no WebSocket frame, so the panel has to go back and look:
-    left to the five-minute poll it would read disarmed, then uncredited."""
+    left to the poll it would read disarmed, then uncredited."""
     console = _console()
     await setup_integration(hass, console, ALL_TRIGGERS)
     console.webhook_effects["night-id"] = lambda payload: None  # not yet
@@ -302,7 +302,7 @@ async def test_an_arm_the_hub_reports_after_the_quick_reads_is_still_seen(
     hass, freezer
 ):
     """An exit delay or a busy console: armed 16s after the press, with nothing
-    pushed. The panel must not go on saying disarmed until the five-minute
+    pushed. The panel must not go on saying disarmed until the next
     poll. Too late to be credited, so it reads as the default profile."""
     console = _console()
     await setup_integration(hass, console, ALL_TRIGGERS)

@@ -31,13 +31,14 @@ _LOGGER = logging.getLogger(__name__)
 # modelKey of an Alarm Hub on the Protect devices WebSocket.
 _ALARM_HUB_MODEL_KEY = "linkstation"
 
-# WebSocket feeds, tried in this order. Protect 7.4 added ``/subscribe/updates``,
-# which sends the same messages for just the model keys asked for (the key is
-# spelled ``linkStation`` in the query, ``linkstation`` in the messages). On 7.4
-# the older all-device feed connects and then stays silent (#5). A console
-# before 7.4 does not have the new path, and the client falls back to the old
-# one. 7.3.74 does not refuse the upgrade for it: it accepts the socket, sends
-# one text frame and closes with this code.
+# Device feeds, tried in this order. Protect 7.4 added ``/subscribe/updates``,
+# which sends device messages for just the model keys asked for (the key is
+# spelled ``linkStation`` in the query, ``linkstation`` in the messages). A
+# console before 7.4 does not have that path, and the client falls back to the
+# all-device feed, which is where those consoles report a hub. 7.3.74 does not
+# refuse the upgrade: it accepts the socket, sends one text frame and closes
+# with one of the codes below. On 7.4 both feeds connect and neither mentions
+# a hub (#5); its changes come from ``_EVENTS_WS_PATH``.
 _WS_PATHS = ("/v1/subscribe/updates?modelKeys=linkStation", "/v1/subscribe/devices")
 # Close codes that say the console will not serve this path: 4404 where the
 # endpoint does not exist (7.3), 4422 and 4500 where it rejects ``modelKeys``.
@@ -115,7 +116,7 @@ def alarm_hub_event_frame(raw: str) -> dict[str, Any] | None:
 
     The result is an ``update`` for the hub, shaped like the frames the devices
     feed used to send, so the coordinator handles both the same way. Where the
-    event names the input and its new status (``metadata.pin`` and
+    event is new and names the input and its new status (``metadata.pin`` and
     ``metadata.status``, as every captured one does) the frame carries that as
     a delta, which lands at once and cannot lose a short pulse to a slow read;
     where it does not, the frame is a bare notification and the hub is read
@@ -144,7 +145,17 @@ def alarm_hub_event_frame(raw: str) -> dict[str, Any] | None:
     frame_item: dict[str, Any] = {"id": hub_id, "modelKey": _ALARM_HUB_MODEL_KEY}
     pin = _metadata_text(metadata, "pin")
     status = _metadata_text(metadata, "status")
-    if event_type in _INPUT_EVENT_TYPES and pin and pin.isdecimal() and status:
+    # Only a new event carries its status as a delta. Every captured one is an
+    # ``add``; an ``update`` to an event already seen would re-apply a status
+    # the input may have left, so it is a notification and the hub is read.
+    is_new = data.get("type") == "add"
+    if (
+        is_new
+        and event_type in _INPUT_EVENT_TYPES
+        and pin
+        and pin.isdecimal()
+        and status
+    ):
         frame_item["alarmHub"] = {"input": {pin: {"status": status}}}
     return {
         "type": "update",
@@ -153,7 +164,7 @@ def alarm_hub_event_frame(raw: str) -> dict[str, Any] | None:
         # press may never show in a read at all.
         "event": {
             "id": item.get("id") if isinstance(item.get("id"), str) else None,
-            "new": data.get("type") == "add",
+            "new": is_new,
             "type": event_type,
             "hub_id": hub_id,
             "input": int(pin) if pin and pin.isdecimal() else None,

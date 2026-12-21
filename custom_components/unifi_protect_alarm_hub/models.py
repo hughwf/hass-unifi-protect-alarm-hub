@@ -301,8 +301,8 @@ class AlarmHub:
     alarm_hub_armed: str | None
     alarm_hub_battery: Battery | None
     alarm_hub_cover: Cover | None
-    # ``tampered`` / ``restored``: the console's own verdict, which can say
-    # tampered while the cover switch reads closed.
+    # ``tampered`` / ``restored``: the console's tamper alert, which stays
+    # ``tampered`` after the cover closes until it is cleared in Protect.
     alarm_hub_device_tamper: str | None = None
     # ``frozen`` makes the dataclass generate __hash__ from the compared fields,
     # and a dict is unhashable, so the two zone maps are kept out of it: identity

@@ -115,7 +115,7 @@ def test_the_window_is_ten_seconds_and_not_the_poll_interval():
     The window is tied to the request-refresh cooldown because the refresh a
     command fires is what settles the question, and it is deliberately *not*
     tied to the poll interval: with the socket down the next reconciling poll is
-    five minutes away, and five minutes is not a length of time a switch may
+    30 seconds away, and 30 seconds is not a length of time a switch may
     claim a siren is running on the strength of a command nobody confirmed.
     """
     assert OPTIMISTIC_WINDOW == OPTIMISTIC_SECONDS
@@ -158,7 +158,7 @@ async def test_a_command_is_followed_by_a_request_for_what_the_relay_did(hass, f
     Without it a hub that took the command keeps being rendered from the
     pre-command snapshot: the expected state lapses after ten seconds and the
     switch drops back to "off" while the siren is running, and stays there
-    until the next scheduled poll up to five minutes later.
+    until the next scheduled poll.
     """
     console = FakeConsole(hub_json())  # a prompt hub: the relay has moved
     await setup_integration(hass, console)

@@ -801,24 +801,18 @@ def test_hub_device_name_stays_distinct_when_the_console_gave_none(name):
 
 
 @pytest.mark.parametrize(
-    ("cover", "device_tamper", "expected"),
+    ("status", "expected"),
     [
-        ("close", None, False),
-        ("open", None, True),
-        ("close", "tampered", True),
-        ("close", "restored", False),
-        ("open", "restored", True),
-        (None, "tampered", True),
-        (None, "restored", False),
-        (None, None, None),
-        (None, "unknown", None),
+        ("tampered", True),
+        ("restored", False),
+        (None, False),
+        ("unknown", None),
+        ("", None),
     ],
 )
-def test_tamper_is_on_when_the_console_or_the_cover_says_so(
-    cover, device_tamper, expected
-):
-    cover_model = None if cover is None else Cover.from_json({"status": cover})
-    assert logic.tamper_is_on(cover_model, device_tamper) is expected
+def test_the_tamper_alert_is_on_only_while_the_console_says_tampered(status, expected):
+    """No status is no alert; a string the console does not document is unknown."""
+    assert logic.tamper_alert_is_on(status) is expected
 
 
 # --- arm profile ---

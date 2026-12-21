@@ -12,20 +12,27 @@ integration API** directly over its own small HTTP client, with no `uiprotect`
 dependency. It therefore runs side by side with the official UniFi Protect
 integration without any shared-library version conflict.
 
-> **v0.4 — still being validated against real hardware.** Built against the
-> documented public alarm-hub API. Please file issues with debug logs.
+> **0.4.0 is a release candidate.** It runs against real alarm hubs on Protect
+> 7.4, and the fix for
+> [#5](https://github.com/hughwf/hass-unifi-protect-alarm-hub/issues/5) has been
+> confirmed on a second install. See [Status](#status) for what has not been
+> seen on real hardware yet. Please file issues with debug logs.
 
 ## Requirements
 - Home Assistant **2025.11 or newer**. Earlier versions cannot run this: the
   entity plumbing it uses arrived in 2025.3 and the coordinator locking it
   relies on in 2025.11. HACS will not offer the update below that floor.
-- A UniFi OS console running Protect with an adopted **Alarm Hub**.
+- A UniFi OS console running Protect with an adopted **Alarm Hub**. Developed
+  against Protect 7.3.74 and 7.4.119.
 - A Protect **API key** (UniFi OS → Settings → Control Plane → Integrations).
 
 ## Install (HACS custom repository)
 1. HACS → ⋮ → Custom repositories → add `https://github.com/hughwf/hass-unifi-protect-alarm-hub`, category **Integration**.
 2. Install "UniFi Protect Alarm Hub", restart Home Assistant.
 3. Settings → Devices & Services → Add Integration → "UniFi Protect Alarm Hub".
+
+Release candidates are published as GitHub pre-releases. HACS only offers them
+if pre-releases are turned on for this repository.
 
 ## Configuration
 - **Host** — IP/hostname of the UniFi OS console running Protect. Pasting a
@@ -76,9 +83,10 @@ Things it deliberately does not do:
 - **No `triggered` state.** A beeper chirping through an entry delay looks the
   same as a siren, and a panel that cries "triggered" on every arrival is worse
   than one that stays quiet. Use the output switches for a real siren.
-- **Arming or disarming from elsewhere can take up to 30 seconds to show.** The
-  console pushes zone activity but not arm state, so a change made at a keypad
-  or in the Protect app is picked up by the next poll (or the next zone event).
+- **Arming or disarming from elsewhere can take up to 30 seconds to show.** No
+  push for arming has been seen from the console (see [Status](#status)), so a
+  change made at a keypad or in the Protect app is picked up by the next poll
+  (or the next zone event).
   Commands sent from Home Assistant are read back within seconds, and the hub
   is re-checked for five minutes if it is slow to act.
 - **It cannot tell Away from Night when the hub is armed elsewhere.** Measured
@@ -100,7 +108,8 @@ Things it deliberately does not do:
 Per adopted alarm hub (grouped under one device):
 - **Binary sensors** — one per input zone (device_class from zone type:
   motion/door/smoke/sound/safety); a *Fault* diagnostic per zone; *Tamper*,
-  *Armed*, *Connectivity*, and *Backup battery connection*.
+  *Tamper alert*, *Armed*, *Connectivity*, and *Backup battery connection*
+  (the last five are diagnostic entities).
 - **Switches** — one per output channel (on = active; toggling calls the hub's
   trigger-output endpoint).
 - **Sensors** — *Backup battery status* (ok/low/critical) and *Backup battery
@@ -116,6 +125,12 @@ shorted or faulted loop reads **unknown**, not "Closed" — an alarm integration
 must not affirm a secure door on a severed circuit. If you have automations
 conditioned on `state == 'off'`, they will no longer fire for a broken loop; use
 the per-zone *Fault* diagnostic to act on that case explicitly.
+
+**Tamper and Tamper alert are two different things.** *Tamper* follows the
+cover switch, the same "Cover Status" Protect shows for the hub. *Tamper alert*
+is the console's own alert: it turns on when the cover opens and stays on after
+the cover is closed, until the alert is cleared in Protect. A hub that has never
+raised one has no *Tamper alert* entity until it does.
 
 Entities go **unavailable** when their hub is not connected, rather than
 continuing to publish the last thing it said.
@@ -142,22 +157,24 @@ last event; an input stuck longer than that falls back to the poll.
 tried first and refused by these consoles) sends a *notification*: the hub's id and a
 timestamp. The integration reads the hub back over REST in the same instant.
 
-**Everything else is polled every 30 seconds.** Protect 7.4 pushes nothing for
-arming, a hub going offline, tamper, battery, or an output the console switched
-itself, so those can be up to 30 seconds old. The same poll is the fallback
-while a socket is down.
+**Everything else is polled every 30 seconds.** Protect 7.4 has not been seen
+to push anything for arming, a hub going offline, tamper, battery, or an output
+the console switched itself, so those can be up to 30 seconds old. The same poll
+is the fallback while a socket is down.
 
 **The limit, honestly.** A read reports what the hub says *now*. On 7.4 a door
 that opens and closes is carried by its two events, so even a short pulse is
 seen. On older consoles a contact that opens and closes before the read reaches
-the console is missed: a fraction of a second on a quiet hub, up to about
-0.8 seconds when messages arrive back to back, because reads are capped at one
-per read-plus-half-second so a chatty console cannot drive REST traffic as fast
-as it talks.
+the console is missed: a fraction of a second on a quiet hub, and about
+0.8 seconds with a typical 0.3-second read when messages arrive back to back,
+because reads are capped at one per read-plus-half-second so a chatty console
+cannot drive REST traffic as fast as it talks.
 
 **Events for automations.** Every alarm-hub event is also fired on the Home
 Assistant bus as `unifi_protect_alarm_hub_event`, with `type` (for example
-`alarmHubGlassBreak`), `hub_id`, `input`, `status` and `id`. Use it as an event
+`alarmHubGlassBreak`), `hub_id`, `input`, `status` and `id`. `hub_id` is the
+Protect device id, not a Home Assistant device id. `input` is the input number,
+or null when the event names none, and `status` may be null. Use it as an event
 trigger for inputs that trip too briefly to show as a state.
 
 Both sockets are kept alive with a 30-second heartbeat and reconnect with
@@ -201,9 +218,9 @@ attribute (`normal` / `alarm`) if you want to confirm what is arriving.
 **A state change never reached Home Assistant.** Check the log for a WebSocket
 warning: while a socket is down, state only refreshes every 30 seconds, so a
 zone pulse can easily pass unseen. It should reconnect on its own — please file
-an issue with debug logs if it does not. With the socket up, the same thing can
-still happen to a short enough pulse — under a second on a busy hub; see *The
-limit, honestly* above for the numbers.
+an issue with debug logs if it does not. With the socket up, a console older
+than Protect 7.4 can still miss a short enough pulse; see *The limit, honestly*
+above for the numbers.
 
 **Leftover devices or entities.** Nothing here ever deletes a device row or an
 entity: a hub or zone that goes away goes *unavailable* instead, because an
@@ -224,7 +241,16 @@ and those have to be deleted by hand.
   the order the console lists them the first time they are seen.
 
 ## Status
-v0.4 — built against the public alarm-hub API and validated against mocked
-consoles, including upgrades replayed from the registries earlier releases
-actually wrote. Still wants real-world testing. Please report issues with debug
-logs.
+0.4.0 is a release candidate. It runs in a house with two alarm hubs on Protect
+7.4.119, and the fix for #5 has been confirmed on a second install. The test
+suite runs against mocked consoles on Home Assistant 2025.11, 2026.2 and
+2026.10, including upgrades replayed from the registries earlier releases
+actually wrote.
+
+Not yet seen on real hardware:
+- Glass-break, smoke, panic-button, relay and battery events. They are fired on
+  the bus as they arrive, but none has been captured from a real hub.
+- Whether Protect pushes arming and disarming. Until that is known, a change
+  made outside Home Assistant shows on the next 30-second poll.
+
+Please report issues with debug logs.

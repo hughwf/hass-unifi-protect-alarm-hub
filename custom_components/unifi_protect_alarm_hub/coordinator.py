@@ -373,8 +373,8 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
             if self._deltas_evicted and not is_eviction_resync:
                 # An edge we dropped is an edge nobody re-reports, and the reply
                 # about to be published predates it, so the cache is about to go
-                # wrong with nothing to notice: the scheduled poll is up to five
-                # minutes away. Queue a snapshot that postdates the loss instead
+                # wrong with nothing to notice before the next scheduled poll.
+                # Queue a snapshot that postdates the loss instead
                 # -- it waits on the refresh lock this request is holding.
                 #
                 # One follow-up per request that lost a delta, and none from a
@@ -469,7 +469,15 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         """An event named a hub: read it now, and again once it has settled."""
         if self._shutdown_requested:
             return
-        if frame["item"]["id"] in (self.data or {}):
+        hub = (self.data or {}).get(frame["item"]["id"])
+        event = frame.get("event")
+        if hub is not None:
+            if event and event["input"] not in hub.alarm_hub_inputs:
+                # A delta for an input the hub does not list would mint a zone
+                # out of nothing but a status, and an entity is never removed.
+                # Read the hub and let it say what it has.
+                item = {k: v for k, v in frame["item"].items() if k != "alarmHub"}
+                frame = {**frame, "item": item}
             self._on_ws_frame(frame)
         else:
             # The event is about an alarm hub by its type, whatever id it
@@ -478,7 +486,6 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
             self._request_snapshot_promptly()
         self._chase_since = None
         self.async_schedule_followups()
-        event = frame.get("event")
         if event and event["new"]:
             self.hass.bus.async_fire(
                 EVENT_ALARM_HUB, {k: v for k, v in event.items() if k != "new"}
@@ -567,8 +574,8 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
                 raise
             except AlarmHubAuthError as err:
                 # The key was revoked or rotated, so reconnecting cannot fix it:
-                # ask the user for a new one instead of waiting up to five
-                # minutes for the REST poll to reach the same conclusion. HA
+                # ask the user for a new one instead of waiting for the REST
+                # poll to reach the same conclusion. HA
                 # drops the request if a reauth or reconfigure flow for this
                 # entry is already open, so the retry loop cannot stack them up,
                 # and the loop keeps running -- a key repaired by that flow
@@ -661,8 +668,8 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         frame_type = frame.get("type")
         if frame_type in ("add", "remove"):
             # A hub adopted or removed. Rare, and worth a request at once: a
-            # newly adopted hub appearing within ten seconds instead of five
-            # minutes is the behaviour someone is standing there waiting for.
+            # newly adopted hub appearing now instead of on the next poll is
+            # the behaviour someone is standing there waiting for.
             self._request_snapshot()
             return
         if frame_type != "update":
@@ -936,8 +943,8 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         available while push is live is an entity-level statement ("the socket
         is delivering"), not a claim that a poll succeeded, so entity.py is
         where it is expressed: ``AlarmHubBaseEntity.available`` falls back to
-        how recently state was delivered *for its own hub*, for one poll
-        interval, and arms a timer so a socket that goes quiet retires the
+        how recently state was delivered *for its own hub*, for two poll
+        intervals, and arms a timer so a socket that goes quiet retires the
         reading rather than stranding it on screen.
         """
         self.data = hubs

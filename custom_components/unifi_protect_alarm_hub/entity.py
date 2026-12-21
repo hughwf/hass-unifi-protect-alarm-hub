@@ -155,8 +155,8 @@ def async_migrate_hub_identity(
       unique_ids it implies. Both would raise -- ``DeviceIdentifierCollision``
       out of ``async_update_device`` and ValueError out of
       ``async_update_entity`` -- and both mean somebody else is already that
-      hub. All of it is planned before any of it is applied, so a refusal at
-      the last entity does not leave the row half-migrated.
+      hub. The entity ids are checked before anything is applied and the device
+      is moved first, so a refusal from either leaves the row as it was.
 
     Idempotent by construction rather than by a flag: it only ever moves an
     identity *off* a string that names no hardware and onto one that does, so
@@ -188,8 +188,6 @@ def async_migrate_hub_identity(
     new = logic.device_identifier(hub, hub_id)
     if new == old or not logic.names_hardware(new):
         return
-    if devices.async_get_device(identifiers={(DOMAIN, new)}) is not None:
-        return
 
     entities = er.async_get(hass)
     prefix = f"{old}_"
@@ -207,9 +205,18 @@ def async_migrate_hub_identity(
             return
         planned.append((item.entity_id, unique_id))
 
+    # The device first, so a refusal leaves nothing moved. Asking the registry
+    # beforehand who holds the identifier is the lookup Home Assistant
+    # deprecated (identifiers stopped being unique across config entries, and
+    # ``async_get_device`` goes in 2027.8), and its replacement is newer than
+    # the floor this integration supports. Letting the registry refuse is the
+    # one form every supported version agrees on.
+    try:
+        devices.async_update_device(row.id, new_identifiers={(DOMAIN, new)})
+    except dr.DeviceIdentifierCollisionError:
+        return
     for entity_id, unique_id in planned:
         entities.async_update_entity(entity_id, new_unique_id=unique_id)
-    devices.async_update_device(row.id, new_identifiers={(DOMAIN, new)})
     _LOGGER.info(
         "Re-filed the alarm hub recorded as %r under %r, with %d entity ids:"
         " the console had not read the hub's mac when this install was set up,"

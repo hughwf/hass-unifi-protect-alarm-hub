@@ -13,10 +13,12 @@ from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import EntityPlatform
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.unifi_protect_alarm_hub.api import AlarmHubConnectionError
 from custom_components.unifi_protect_alarm_hub.const import DOMAIN, SCAN_INTERVAL
@@ -280,10 +282,10 @@ async def test_a_hub_whose_mac_is_not_a_string_still_gets_its_entities(hass):
     That is inside the entity constructor, so it took the whole platform setup
     down with it and the hub got no entities at all.
     """
-    await setup_integration(hass, FakeConsole(hub_json(mac=["AA", "BB"])))
+    entry = await setup_integration(hass, FakeConsole(hub_json(mac=["AA", "BB"])))
 
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "ah1")})
-    assert device is not None
+    [device] = hub_devices(hass, entry)
+    assert device.identifiers == {(DOMAIN, "ah1")}
     entities = er.async_entries_for_device(er.async_get(hass), device.id)
     assert [entry for entry in entities if entry.unique_id.endswith("_zone_6")]
 
@@ -298,14 +300,15 @@ async def test_two_hubs_without_macs_keep_two_full_sets_of_entities(hass, caplog
     hub's entities were dropped before Home Assistant ever saw them, and there
     was not even a duplicate-unique_id line in the log to notice.
     """
-    await setup_integration(
+    entry = await setup_integration(
         hass,
         FakeConsole(hub_json("ah1", mac="", name="Hall Hub"), hub_json("ah2", mac="")),
     )
 
-    devices = dr.async_get(hass)
-    assert devices.async_get_device(identifiers={(DOMAIN, "ah1")}) is not None
-    assert devices.async_get_device(identifiers={(DOMAIN, "ah2")}) is not None
+    assert [device.identifiers for device in hub_devices(hass, entry)] == [
+        {(DOMAIN, "ah1")},
+        {(DOMAIN, "ah2")},
+    ]
 
     registered = unique_ids(hass)
     for suffix in ("tamper", "armed", "connectivity", "battery_connection", "output_1"):
@@ -629,6 +632,39 @@ async def test_a_row_naming_no_hardware_is_re_filed_under_one_that_does(
         {(DOMAIN, becomes)}
     ]
     assert hass.states.get(before[f"{filed_as}_zone_6"]).state == STATE_OFF
+
+
+async def test_a_re_filing_the_registry_refuses_leaves_the_row_as_it_was(hass):
+    """Another config entry already files a device under the hub's mac.
+
+    Whether that is a collision depends on the Home Assistant version: device
+    identifiers were unique across the whole registry until they became unique
+    per config entry. Either answer is fine. What is not fine is half of one,
+    the device under one identity and its entities under the other, so the
+    assertion is that the two agree whichever way the registry ruled.
+    """
+    other = MockConfigEntry(
+        domain=DOMAIN, data={}, disabled_by=ConfigEntryDisabler.USER
+    )
+    other.add_to_hass(hass)
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=other.entry_id, identifiers={(DOMAIN, MAC)}
+    )
+    entry = add_entry(hass)
+    device = as_an_earlier_release_left_it(hass, entry, "")
+
+    await start(hass, entry, FakeConsole(hub_json(mac=MAC)))
+
+    row = dr.async_get(hass).async_get(device.id)
+    [(_, identity)] = row.identifiers
+    assert identity in ("", MAC)
+    filed = {
+        item.unique_id
+        for item in er.async_entries_for_device(
+            er.async_get(hass), device.id, include_disabled_entities=True
+        )
+    }
+    assert filed == {f"{identity}_{suffix}" for _, suffix in RELEASED_ENTITIES}
 
 
 @pytest.mark.parametrize(
