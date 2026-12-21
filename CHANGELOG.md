@@ -52,6 +52,7 @@ Upgrading from 0.3.x needs no changes: entity ids and unique ids are the same.
   is created once the console first reports one. *Tamper* still follows the
   cover switch, as before.
 - Zones carry an `enabled` attribute: whether Protect has the input switched on.
+- An MIT license. The repository had none.
 
 Earlier releases are described on the
 [releases page](https://github.com/hughwf/hass-unifi-protect-alarm-hub/releases).
