@@ -268,3 +268,6 @@ Not yet seen on real hardware:
   made outside Home Assistant shows on the next 30-second poll.
 
 Please report issues with debug logs.
+
+## License
+[MIT](LICENSE)
