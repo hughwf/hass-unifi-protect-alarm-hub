@@ -65,10 +65,13 @@ Assistant works by pointing this integration at alarms you create in Protect:
    that action. Saving reloads the integration.
 
 An `alarm_control_panel` entity then appears, offering only the actions you
-configured. With every field blank there is no panel — only the read-only
-entities — because a panel that cannot act would just repeat the *Armed* sensor.
-Clearing every field later removes the panel again, along with any name or
-area you gave it.
+configured. With every field blank there is no panel, because a panel that
+cannot act would just repeat the *Armed* sensor. The sensors and the output
+switches work either way. Clearing every field later removes the panel again,
+along with any name or area you gave it.
+
+Home Assistant offers *Disarm* on every alarm panel. If you left the Disarm
+field blank, pressing it returns an error that says no Trigger ID is configured.
 
 **Away or Night.** The hub reports *whether* it is armed but not *which*
 profile, so the panel shows the profile **Home Assistant last armed**: press
@@ -94,6 +97,12 @@ Things it deliberately does not do:
 - **A webhook that Protect accepts but does not act on can mislabel one arm.** If
   someone then arms from a keypad within 20 seconds, the panel shows the profile
   you pressed until the next disarm.
+- **An arm the hub is slow to report (over about 15 seconds) reads as the
+  default.**
+  Your press is credited only if a read sees the hub armed within 20 seconds.
+  The quick reads after a press end at about 15, so treat 15 as the limit.
+  A slower arm still shows as armed, as *armed away* (or *armed night* if Night
+  is the only action you configured).
 - **It cannot check that a Trigger ID exists until you use it.** The form turns
   away anything not shaped like one (a pasted Trigger Link, say), but a mistyped
   ID surfaces as an error on the first arm/disarm attempt, which says to check
@@ -170,12 +179,16 @@ the console is missed: a fraction of a second on a quiet hub, and about
 because reads are capped at one per read-plus-half-second so a chatty console
 cannot drive REST traffic as fast as it talks.
 
-**Events for automations.** Every alarm-hub event is also fired on the Home
-Assistant bus as `unifi_protect_alarm_hub_event`, with `type` (for example
-`alarmHubGlassBreak`), `hub_id`, `input`, `status` and `id`. `hub_id` is the
-Protect device id, not a Home Assistant device id. `input` is the input number,
-or null when the event names none, and `status` may be null. Use it as an event
-trigger for inputs that trip too briefly to show as a state.
+**Events for automations.** Each new alarm-hub event the console sends is also
+fired on the Home Assistant bus as `unifi_protect_alarm_hub_event`, with `type`
+(for example `alarmHubMotion`), `hub_id`, `pin`, `status` and `id`. `hub_id` is
+the Protect device id, not a Home Assistant device id, and is null when the
+event did not name a hub this integration holds. `pin` is the number the
+console sent, which is the input number on door, window and motion events.
+`pin` and `status` may be null. Use it as an event trigger for inputs that trip
+too briefly to show as a state. Only `alarmHubEntryOpened`,
+`alarmHubEntryClosed` and `alarmHubMotion` have been captured from hardware, so
+for anything else listen in Developer Tools → Events to see what yours sends.
 
 Both sockets are kept alive with a 30-second heartbeat and reconnect with
 exponential backoff, and a reconnect resyncs in full. A connection failure never
@@ -222,11 +235,12 @@ an issue with debug logs if it does not. With the socket up, a console older
 than Protect 7.4 can still miss a short enough pulse; see *The limit, honestly*
 above for the numbers.
 
-**Leftover devices or entities.** Nothing here ever deletes a device row or an
-entity: a hub or zone that goes away goes *unavailable* instead, because an
-entity that vanishes takes every automation naming it with it. An install that
-went through a rough adoption can therefore accumulate rows you no longer want,
-and those have to be deleted by hand.
+**Leftover devices or entities.** With one exception, nothing here deletes a
+device row or an entity: a hub or zone that goes away goes *unavailable*
+instead, because an entity that vanishes takes every automation naming it with
+it. An install that went through a rough adoption can therefore accumulate rows
+you no longer want, and those have to be deleted by hand. The exception is the
+alarm panel, which is removed when you clear every Trigger ID.
 
 ## Known limitations
 - A hub with **no usable mac** (none reported, or the `000000000000` /

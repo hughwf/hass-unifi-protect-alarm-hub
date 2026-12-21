@@ -160,6 +160,7 @@ class FakeConsole:
         # relay, and the console answers from the state it had a moment ago.
         self.relay_follows_command = True
         self._on_frame: Any = None
+        self._on_event: Any = None
 
     async def async_get_alarm_hubs(self) -> list[AlarmHub]:
         self.polls += 1
@@ -198,6 +199,11 @@ class FakeConsole:
         """Deliver one devices-WS frame to the coordinator's real callback."""
         assert self._on_frame is not None, "the WebSocket has not subscribed yet"
         self._on_frame(frame)
+
+    def push_event(self, frame: dict[str, Any]) -> None:
+        """Deliver one events-WS frame, as ``alarm_hub_event_frame`` shapes it."""
+        assert self._on_event is not None, "the events socket has not subscribed yet"
+        self._on_event(frame)
 
 
 def add_entry(
@@ -339,14 +345,20 @@ async def _async_setup(
     client.async_trigger_output = AsyncMock(side_effect=console.async_trigger_output)
     client.async_fire_webhook = AsyncMock(side_effect=console.async_fire_webhook)
 
-    async def _subscribe(on_frame, on_connected=None) -> None:
-        console._on_frame = on_frame
-        if on_connected is not None:
-            on_connected()
-        await asyncio.Event().wait()  # stay "connected" until unload cancels it
+    def _subscription(attribute: str) -> Any:
+        async def _subscribe(on_frame, on_connected=None) -> None:
+            setattr(console, attribute, on_frame)
+            if on_connected is not None:
+                on_connected()
+            await asyncio.Event().wait()  # "connected" until unload cancels it
 
-    client.async_subscribe_devices = AsyncMock(side_effect=_subscribe)
-    client.async_subscribe_events = AsyncMock(side_effect=_subscribe)
+        return _subscribe
+
+    # Each socket keeps its own callback. Sharing one sent every devices frame
+    # a test pushed through the events handler, which proved nothing about the
+    # devices path.
+    client.async_subscribe_devices = AsyncMock(side_effect=_subscription("_on_frame"))
+    client.async_subscribe_events = AsyncMock(side_effect=_subscription("_on_event"))
 
     with patch(
         "custom_components.unifi_protect_alarm_hub.AlarmHubApiClient",

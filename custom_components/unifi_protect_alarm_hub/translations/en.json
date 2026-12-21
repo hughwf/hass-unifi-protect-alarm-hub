@@ -49,7 +49,7 @@
     "step": {
       "init": {
         "title": "Arm and disarm from Home Assistant",
-        "description": "The Alarm Hub forces UniFi's Global Alarm Manager, where the API cannot set the arm profile directly. Instead, in UniFi Protect → Alarm Manager create an alarm for each action you want, with Trigger = Webhook and Action = Arm (pick the profile) or Disarm, then paste each alarm's Trigger ID here. Leave all three blank for read-only entities. Saving reloads the integration.",
+        "description": "The Alarm Hub forces UniFi's Global Alarm Manager, where the API cannot set the arm profile directly. Instead, in UniFi Protect → Alarm Manager create an alarm for each action you want, with Trigger = Webhook and Action = Arm (pick the profile) or Disarm, then paste each alarm's Trigger ID here. Leave all three blank for no alarm panel; the sensors and output switches work either way. Saving reloads the integration.",
         "data": {
           "arm_away_trigger_id": "Arm Away — webhook Trigger ID",
           "arm_night_trigger_id": "Arm Night — webhook Trigger ID",

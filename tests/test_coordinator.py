@@ -2028,7 +2028,7 @@ async def test_a_tripped_motion_input_is_read_until_it_clears(hass, console):
     t0 = hass.loop.time()
 
     await console.advance(35.0)
-    assert _starts(console, t0) == [10.0, 20.1, 30.3]
+    assert _starts(console, t0) == [10.0, 20.0, 30.0]
     status = "normal"
     await console.advance(60.0)
 
@@ -2089,7 +2089,7 @@ async def test_an_event_for_an_input_the_hub_does_not_list_mints_no_zone(hass, c
         "new": True,
         "type": "alarmHubEntryOpened",
         "hub_id": "ah1",
-        "input": 99,
+        "pin": 99,
         "status": "alarm",
     }
 
@@ -2176,6 +2176,10 @@ class _EventsClient:
         if ending == "refuse":
             raise AlarmHubConnectionError("refused")
         on_connected()
+        if ending == "last":
+            self.lasts()  # stays up long enough to count as a recovery
+        if ending in ("drop", "last"):
+            raise AlarmHubConnectionError("dropped")
         if ending == "hang":
             await asyncio.Event().wait()
 
@@ -2250,7 +2254,7 @@ async def test_a_new_event_is_fired_on_the_bus_and_a_repeat_of_it_is_not(hass, c
         "new": True,
         "type": "alarmHubGlassBreak",
         "hub_id": frame["item"]["id"],
-        "input": 4,
+        "pin": 4,
         "status": "alarm",
     }
 
@@ -2289,4 +2293,147 @@ async def test_an_events_connection_that_lasted_restarts_the_backoff(hass):
     # Two refusals ramp 1, 2; the connection that was up resets it; then 1 again
     # doubles to 2 after the next refusal.
     assert sleeps == [1.0, 2.0, 1.0, 2.0]
+    await coord.async_shutdown()
+
+
+def _input_event(event_id: str, status: str, zone: int = 6) -> dict:
+    """A new event naming an input, as ``alarm_hub_event_frame`` shapes it."""
+    frame = _frame(zone, status)
+    frame["event"] = {
+        "id": event_id,
+        "new": True,
+        "type": "alarmHubEntryOpened",
+        "hub_id": "ah1",
+        "pin": zone,
+        "status": status,
+    }
+    return frame
+
+
+async def test_an_event_delivered_twice_is_applied_and_fired_once(hass, console):
+    """Whether a console resends an event when it reconnects has not been seen.
+
+    If one does, the first copy is the event. The second would put back a
+    status the input has since left, and fire an automation a second time.
+    """
+    coord = await console.coordinator()
+    fired = []
+    hass.bus.async_listen(EVENT_ALARM_HUB, lambda e: fired.append(e.data["id"]))
+
+    coord._on_hub_event(_input_event("e1", "alarm"))
+    coord._on_hub_event(_input_event("e2", "normal"))
+    coord._on_hub_event(_input_event("e1", "alarm"))
+    await hass.async_block_till_done()
+
+    assert coord.data["ah1"].alarm_hub_inputs[6].status == "normal"
+    # Sorted: a listener that is not a callback runs on a worker thread, so the
+    # order two of them finish in is not the order the events were fired in.
+    assert sorted(fired) == ["e1", "e2"]
+    await coord.async_shutdown()
+
+
+async def test_an_event_that_names_no_hub_we_hold_says_so_on_the_bus(hass, console):
+    """An input with a camera linked can carry the camera's id, not the hub's."""
+    coord = await console.coordinator()
+    seen = []
+    hass.bus.async_listen(EVENT_ALARM_HUB, lambda e: seen.append(dict(e.data)))
+    frame = _hub_event("camera1")
+    frame["event"] = {**_input_event("e1", "alarm")["event"], "hub_id": "camera1"}
+
+    coord._on_hub_event(frame)
+    await hass.async_block_till_done()
+
+    assert [event["hub_id"] for event in seen] == [None]
+    await coord.async_shutdown()
+
+
+async def test_a_chase_read_that_fails_does_not_end_the_chase(hass, console):
+    """The next look was booked by the reply, so one timeout ended them all."""
+    failing = False
+
+    def answer():
+        if failing:
+            raise AlarmHubConnectionError("timed out")
+        return [_hub_reporting(4, "alarm")]
+
+    coord = await console.coordinator(answer=answer)
+    t0 = hass.loop.time()
+
+    failing = True
+    await console.advance(15.0)
+    failing = False
+    await console.advance(10.0)
+
+    assert _starts(console, t0) == [10.0, 20.0]
+    await coord.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ({"alarmHub": {"input": {"6": {"status": "alarm"}}}}, frozenset({6})),
+        (
+            {"id": "ah1", "lastEvent": 1, "alarmHub": {"input": {"6": {}, "7": {}}}},
+            frozenset({6, 7}),
+        ),
+        ({"alarmHub": {"input": {"6": {}}, "armed": "on"}}, None),
+        ({"state": "CONNECTED", "alarmHub": {"input": {"6": {}}}}, None),
+        ({"alarmHub": {"armed": "on"}}, None),
+        ({"lastEvent": 1}, None),
+        ({"alarmHub": {"input": {"x": {}}}}, None),
+        ({"alarmHub": {"input": []}}, None),
+    ],
+)
+def test_a_delta_names_inputs_only_when_inputs_are_all_it_carries(item, expected):
+    assert coordinator_module.inputs_named(item) == expected
+
+
+async def test_a_socket_that_keeps_dropping_announces_one_recovery(hass, caplog):
+    """A console that accepts the events socket and drops it again, repeatedly.
+
+    The outage is warned about once. The recovery was announced at info level
+    on every retry, which is once a minute for as long as it went on.
+    """
+    client = _EventsClient(["refuse", "drop", "drop", "hang"])
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    real_sleep = asyncio.sleep
+
+    async def _sleep(_delay: float) -> None:
+        await real_sleep(0)
+
+    with (
+        patch.object(coordinator_module.asyncio, "sleep", _sleep),
+        caplog.at_level(logging.DEBUG, logger=coordinator_module.__name__),
+    ):
+        coord.start_ws()
+        await _settle(hass)
+        await hass.async_block_till_done()
+
+    resumed = [r for r in caplog.records if "events WebSocket reconnected" in r.message]
+    assert [r.levelno for r in resumed] == [logging.INFO, logging.DEBUG, logging.DEBUG]
+    await coord.async_shutdown()
+
+
+async def test_a_second_outage_announces_its_own_recovery(hass, caplog, freezer):
+    """Once per outage, not once per run of Home Assistant."""
+    client = _EventsClient(["refuse", "last", "hang"])
+    client.lasts = lambda: freezer.tick(WS_WARN_REARM_UPTIME + 1)
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    real_sleep = asyncio.sleep
+
+    async def _sleep(_delay: float) -> None:
+        await real_sleep(0)
+
+    with (
+        patch.object(coordinator_module.asyncio, "sleep", _sleep),
+        caplog.at_level(logging.DEBUG, logger=coordinator_module.__name__),
+    ):
+        coord.start_ws()
+        await _settle(hass)
+        await hass.async_block_till_done()
+
+    resumed = [r for r in caplog.records if "events WebSocket reconnected" in r.message]
+    assert [r.levelno for r in resumed] == [logging.INFO, logging.INFO]
     await coord.async_shutdown()

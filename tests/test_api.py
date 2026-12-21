@@ -862,7 +862,7 @@ def test_an_alarm_hub_event_carries_what_the_console_said_for_the_bus():
         "new": True,
         "type": "alarmHubEntryOpened",
         "hub_id": "hub1",
-        "input": 3,
+        "pin": 3,
         "status": "alarm",
     }
     assert alarm_hub_event_frame(_HUB_EVENT_CLOSED_UPDATE)["event"]["new"] is False
@@ -1032,3 +1032,59 @@ async def test_reads_are_requested_as_they_always_were():
     session = _FakeSession(_FakeResp(200, []))
     await _client(session).async_get_alarm_hubs()
     assert "allow_redirects" not in session.calls[-1][2]
+
+
+@pytest.mark.parametrize("pin", ["9" * 5000, "12345", "\u0663", "-1", "3.0"])
+def test_a_pin_that_is_not_a_small_number_is_not_read_as_one(pin):
+    """``int`` raises on a long enough run of digits, and that ended the socket."""
+    frame = alarm_hub_event_frame(_HUB_EVENT.replace('"3"', f'"{pin}"'))
+
+    assert "alarmHub" not in frame["item"]
+    assert frame["event"]["pin"] is None
+
+
+def test_a_devices_frame_too_deep_to_parse_is_dropped_not_raised():
+    assert alarm_hub_frame("[" * 100_000) is None
+
+
+async def test_a_frame_too_deep_to_parse_does_not_end_the_subscription(caplog):
+    """With debug logging on, every frame is parsed once more for the log."""
+    session = _WSFakeSession([_text("[" * 100_000), _text(_HUB_EVENT)])
+    frames = []
+
+    with caplog.at_level(logging.DEBUG, logger=api.__name__):
+        await _client(session).async_subscribe_events(frames.append)
+
+    assert len(frames) == 1
+
+
+async def test_a_refusal_by_close_code_is_asked_again_after_an_hour(freezer):
+    """A console that is still starting can close with 4500.
+
+    That is not a feed it does not serve, and believing it for good left the
+    older feed in use until the integration was reloaded.
+    """
+    session = _WSFakeSession([_text('{"item": {"modelKey": "linkstation"}}')])
+    real_connect = session.ws_connect
+
+    def ws_connect(url, **kw):
+        if "/subscribe/updates" in url:
+            session.connect_calls.append((url, kw))
+            return _FakeWS([], close_code=4500)
+        return real_connect(url, **kw)
+
+    session.ws_connect = ws_connect
+    client = _client(session)
+
+    await client.async_subscribe_devices(lambda _f: None)
+    await client.async_subscribe_devices(lambda _f: None)
+    freezer.tick(3601)
+    await client.async_subscribe_devices(lambda _f: None)
+
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.connect_calls] == [
+        "updates?modelKeys=linkStation",
+        "devices",
+        "devices",
+        "updates?modelKeys=linkStation",
+        "devices",
+    ]

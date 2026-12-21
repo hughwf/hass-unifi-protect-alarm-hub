@@ -9,7 +9,6 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -20,6 +19,7 @@ from .entity import (
     AlarmHubBaseEntity,
     async_hub_device_ids,
     async_reconcile_on_update,
+    async_sync_device_names,
 )
 from .logic import HubDeviceIds
 from .models import AlarmHub, InputZone
@@ -66,6 +66,8 @@ async def async_setup_entry(
         return entities
 
     async_reconcile_on_update(entry, coordinator, devices, async_add_entities, _build)
+    # After the line above, which is what teaches ``devices`` the hubs.
+    async_sync_device_names(hass, entry, coordinator, devices)
 
 
 class _ZoneBase(AlarmHubBaseEntity, BinarySensorEntity):
@@ -104,6 +106,10 @@ class _ZoneBase(AlarmHubBaseEntity, BinarySensorEntity):
     @property
     def available(self) -> bool:
         return super().available and self._zone is not None
+
+    def _vouched_for(self, inputs: frozenset[int] | None) -> bool:
+        """A pushed change vouches for the input it names, and for no other."""
+        return inputs is None or self._zone_id in inputs
 
 
 class ZoneBinarySensor(_ZoneBase):
@@ -259,23 +265,6 @@ class ConnectivityBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         hub = self.hub
         return logic.hub_is_connected(hub) if hub else None
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Carry a hub renamed in Protect to its device (one entity per hub does)."""
-        hub = self.hub
-        if hub is not None and hub.name:
-            registry = dr.async_get(self.hass)
-            entry = self.registry_entry
-            device = (
-                registry.async_get(entry.device_id)
-                if entry and entry.device_id
-                else None
-            )
-            name = logic.hub_device_name(hub, self._device_id)
-            if device is not None and device.name != name:
-                registry.async_update_device(device.id, name=name)
-        super()._handle_coordinator_update()
 
 
 class BatteryConnectionBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):

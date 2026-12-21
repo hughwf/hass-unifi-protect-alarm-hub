@@ -16,6 +16,7 @@ from custom_components.unifi_protect_alarm_hub.const import DOMAIN, SCAN_INTERVA
 from platform_common import (  # noqa: F401  (unload_entries is an autouse fixture)
     MAC,
     FakeConsole,
+    add_entry,
     advance,
     entity_ids,
     hub_devices,
@@ -25,6 +26,7 @@ from platform_common import (  # noqa: F401  (unload_entries is an autouse fixtu
     published_states,
     restart,
     setup_integration,
+    start,
     unique_ids,
     unload_entries,
 )
@@ -499,4 +501,27 @@ async def test_renaming_the_hub_in_protect_renames_its_device(hass, freezer):
 
     await advance(hass, freezer, SCAN_INTERVAL.total_seconds() + 1)
 
+    assert [device.name for device in hub_devices(hass, entry)] == ["Barn Hub"]
+
+
+async def test_the_rename_does_not_depend_on_an_entity_being_enabled(hass, freezer):
+    """The rename used to ride on the Connectivity sensor, a diagnostic entity.
+
+    Someone who disabled it kept the device name the hub had when it was added.
+    """
+    entry = add_entry(hass)
+    er.async_get(hass).async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}_connectivity",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    console = FakeConsole(hub_json())
+    await start(hass, entry, console)
+    console.payloads[0]["name"] = "Barn Hub"
+
+    await advance(hass, freezer, SCAN_INTERVAL.total_seconds() + 1)
+
+    assert hass.states.get("binary_sensor.alarm_hub_kit_connectivity") is None
     assert [device.name for device in hub_devices(hass, entry)] == ["Barn Hub"]

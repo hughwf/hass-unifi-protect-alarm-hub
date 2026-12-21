@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
@@ -46,6 +47,10 @@ _WS_CLOSE_REFUSED = frozenset({4404, 4422, 4500})
 # A refusal comes at once. The same code from a socket that has been up longer
 # than this (seconds) is a console restarting, and must not demote it for good.
 _WS_REFUSAL_WINDOW = 5.0
+# How long a 4422 or a 4500 is believed (seconds). A console can close a socket
+# with one while it is still starting, and only asking again tells that from a
+# feed it does not serve. "Not found", as a 404 or a 4404, is believed for good.
+_WS_REFUSAL_RETRY = 3600.0
 
 # Where Protect 7.4 reports alarm-hub input changes (#5). Neither device feed
 # mentions a hub there any more: a door opening arrives only as an event of
@@ -99,7 +104,7 @@ def alarm_hub_frame(raw: str) -> dict[str, Any] | None:
     """
     try:
         data = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -143,20 +148,14 @@ def alarm_hub_event_frame(raw: str) -> dict[str, Any] | None:
     if not isinstance(hub_id, str):
         return None
     frame_item: dict[str, Any] = {"id": hub_id, "modelKey": _ALARM_HUB_MODEL_KEY}
-    pin = _metadata_text(metadata, "pin")
+    pin = _pin_number(_metadata_text(metadata, "pin"))
     status = _metadata_text(metadata, "status")
     # Only a new event carries its status as a delta. Every captured one is an
     # ``add``; an ``update`` to an event already seen would re-apply a status
     # the input may have left, so it is a notification and the hub is read.
     is_new = data.get("type") == "add"
-    if (
-        is_new
-        and event_type in _INPUT_EVENT_TYPES
-        and pin
-        and pin.isdecimal()
-        and status
-    ):
-        frame_item["alarmHub"] = {"input": {pin: {"status": status}}}
+    if is_new and event_type in _INPUT_EVENT_TYPES and pin is not None and status:
+        frame_item["alarmHub"] = {"input": {str(pin): {"status": status}}}
     return {
         "type": "update",
         "item": frame_item,
@@ -167,10 +166,23 @@ def alarm_hub_event_frame(raw: str) -> dict[str, Any] | None:
             "new": is_new,
             "type": event_type,
             "hub_id": hub_id,
-            "input": int(pin) if pin and pin.isdecimal() else None,
+            # The console's own word for it. An input on the events captured;
+            # what it numbers on a relay or a tamper event has not been seen.
+            "pin": pin,
             "status": status,
         },
     }
+
+
+def _pin_number(text: str | None) -> int | None:
+    """An event's ``pin`` as a number, or None when it is not plausibly one.
+
+    Bounded before it is converted: ``int`` refuses a long enough run of digits
+    with a ValueError, and one frame must not be able to end the subscription.
+    """
+    if text and text.isascii() and text.isdecimal() and len(text) <= 4:
+        return int(text)
+    return None
 
 
 def _metadata_text(metadata: Any, key: str) -> str | None:
@@ -191,7 +203,7 @@ def frame_model_key(raw: str) -> str | None:
     """
     try:
         key = json.loads(raw)["item"]["modelKey"]
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         return None
     return key if isinstance(key, str) else None
 
@@ -264,7 +276,7 @@ class AlarmHubApiClient:
         self._headers = {"X-API-KEY": api_key}
         # Set once this console has shown it lacks the 7.4 updates feed, so a
         # reconnect goes straight to the feed that works.
-        self._updates_feed_missing = False
+        self._skip_updates_feed_until = 0.0
         self._session = session
 
     async def _request(
@@ -385,7 +397,8 @@ class AlarmHubApiClient:
         reconnect loop can tell "this key is dead" from "the link broke, try
         again" — retrying a revoked key forever is the failure this prevents.
         """
-        paths = _WS_PATHS[1:] if self._updates_feed_missing else _WS_PATHS
+        now = asyncio.get_running_loop().time()
+        paths = _WS_PATHS[1:] if now < self._skip_updates_feed_until else _WS_PATHS
         try:
             for path in paths:
                 last = path == paths[-1]
@@ -414,6 +427,9 @@ class AlarmHubApiClient:
                             ):
                                 raise
                             refusal = f"close code {ws.close_code}"
+                            believed = (
+                                math.inf if ws.close_code == 4404 else _WS_REFUSAL_RETRY
+                            )
                         else:
                             return
                 except aiohttp.WSServerHandshakeError as err:
@@ -423,7 +439,10 @@ class AlarmHubApiClient:
                     if err.status != 404 or last:
                         raise
                     refusal = f"status {err.status}"
-                self._updates_feed_missing = True
+                    believed = math.inf
+                self._skip_updates_feed_until = (
+                    asyncio.get_running_loop().time() + believed
+                )
                 _LOGGER.debug(
                     "Devices WebSocket: console does not serve %s (%s), using"
                     " the older feed",

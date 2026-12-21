@@ -11,6 +11,7 @@ the hub reports ``armed`` and nothing that tells the two apart.
 from __future__ import annotations
 
 import asyncio
+import itertools
 from typing import Any
 
 import pytest
@@ -45,6 +46,7 @@ from platform_common import (  # noqa: F401  (unload_entries is an autouse fixtu
     restart_unloaded,
     setup_integration,
     unload_entries,
+    zone_frame,
 )
 
 PANEL = "alarm_control_panel.alarm_hub_kit"
@@ -289,9 +291,16 @@ async def test_every_follow_up_read_is_made_and_then_they_stop(hass, freezer):
     await setup_integration(hass, console, ALL_TRIGGERS)
     console.webhook_effects["night-id"] = lambda payload: None  # never arms
     await _call(hass, "alarm_arm_night")
-    polls = console.polls
-    await _tick(hass, freezer, int(sum(SETTLE_DELAYS)) + 1)
-    assert console.polls >= polls + len(SETTLE_DELAYS)
+    read_at = []
+    for second in range(1, int(sum(SETTLE_DELAYS)) + 2):
+        polls = console.polls
+        await advance(hass, freezer, 1)
+        if console.polls > polls:
+            read_at.append(second)
+    # Each delay on its own second. A count would not do: the ordinary poll
+    # reads too, and made up the number with six of these missing.
+    due = list(itertools.accumulate(int(delay) for delay in SETTLE_DELAYS))
+    assert [d for d in due if not {d, d + 1} & set(read_at)] == []
     # After the last one, only the ordinary poll is left.
     polls = console.polls
     await _tick(hass, freezer, 4 * int(SCAN_INTERVAL.total_seconds()))
@@ -527,4 +536,156 @@ async def test_a_console_that_never_answered_is_not_reported_as_a_refusal(hass):
     with pytest.raises(HomeAssistantError, match="Could not confirm"):
         await _call(hass, "alarm_arm_night")
     await hass.async_block_till_done()
+    assert _state(hass) == "armed_night"
+
+
+def _service(hass, service: str) -> asyncio.Task:
+    """A panel service call left running, for a test that holds its answer back."""
+    return hass.async_create_task(
+        hass.services.async_call(
+            "alarm_control_panel", service, {"entity_id": PANEL}, blocking=True
+        )
+    )
+
+
+async def test_an_answer_that_arrives_after_a_later_press_does_not_overrule_it(
+    hass, freezer
+):
+    """Arm Night, whose answer is slow, then Arm Away, answered at once.
+
+    The console acted on them in the order they were sent, so Away is what it
+    armed. The Night answer arriving last used to take the label.
+    """
+    console = _console()
+    entry = await setup_integration(hass, console, ALL_TRIGGERS)
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def fire(trigger_id: str) -> None:
+        if trigger_id == "night-id":
+            started.set()
+            await gate.wait()
+        await console.async_fire_webhook(trigger_id)
+
+    entry.runtime_data.client.async_fire_webhook.side_effect = fire
+    night = _service(hass, "alarm_arm_night")
+    await asyncio.wait_for(started.wait(), 1)
+    # Not ``_call``: it waits for every task, and Night is being held open.
+    await hass.services.async_call(
+        "alarm_control_panel", "alarm_arm_away", {"entity_id": PANEL}, blocking=True
+    )
+    assert _state(hass) == "armed_away"
+
+    gate.set()
+    await night
+    await _tick(hass, freezer, 3)
+
+    assert _state(hass) == "armed_away"
+
+
+async def test_a_door_opening_does_not_take_the_credit_for_an_arm(hass, freezer):
+    """Armed Away, then Disarm and Arm Night in quick succession.
+
+    Until a read lands the cache still says armed, from before either press. A
+    door opening is an update too, and it used to credit that old armed state
+    to the Night command: the panel read Night over a disarmed house, and the
+    real arm, when it came, read Away.
+    """
+    console = _console(armed="on")
+    entry = await setup_integration(hass, console, ALL_TRIGGERS)
+    client = entry.runtime_data.client
+    console.webhook_effects["night-id"] = lambda payload: None  # arms later
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        started.set()
+        await gate.wait()
+        return await console.async_get_alarm_hubs()
+
+    client.async_get_alarm_hubs.side_effect = slow
+    disarm = _service(hass, "alarm_disarm")
+    await asyncio.wait_for(started.wait(), 1)  # the disarm's read is out
+    await hass.services.async_call(
+        "alarm_control_panel", "alarm_arm_night", {"entity_id": PANEL}, blocking=True
+    )
+
+    console.push(zone_frame("alarm"))
+    relabelled = _state(hass)
+
+    gate.set()
+    client.async_get_alarm_hubs.side_effect = console.async_get_alarm_hubs
+    await disarm
+    assert relabelled == "armed_away"  # stale, but still what it was
+    await _tick(hass, freezer, 2)
+    assert _state(hass) == "disarmed"
+    _arm(console.payloads[0])
+    await _tick(hass, freezer, 6)
+
+    assert _state(hass) == "armed_night"
+
+
+async def test_an_answer_that_arrives_after_unload_starts_nothing(hass):
+    """The follow-up reads for five minutes, on a coordinator nobody holds."""
+    console = _console()
+    entry = await setup_integration(hass, console, ALL_TRIGGERS)
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def fire(_trigger_id: str) -> None:
+        started.set()
+        await gate.wait()
+
+    entry.runtime_data.client.async_fire_webhook.side_effect = fire
+    call = _service(hass, "alarm_arm_away")
+    await asyncio.wait_for(started.wait(), 1)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    gate.set()
+    await call
+    await hass.async_block_till_done()
+
+    assert not [
+        task for task in asyncio.all_tasks() if "panel_settle" in task.get_name()
+    ]
+
+
+async def test_a_read_between_the_press_and_its_answer_can_take_the_credit(hass):
+    """The hub arms, a poll sees it, and only then does the webhook answer.
+
+    The poll's reply lands last. Counted from the answer, that read was too old
+    to credit and the panel said Away until the next one.
+    """
+    console = _console()
+    entry = await setup_integration(hass, console, ALL_TRIGGERS)
+    coordinator = entry.runtime_data
+    client = coordinator.client
+    pressed, answer = asyncio.Event(), asyncio.Event()
+    reading, reply = asyncio.Event(), asyncio.Event()
+
+    async def fire(trigger_id: str) -> None:
+        await console.async_fire_webhook(trigger_id)
+        pressed.set()
+        await answer.wait()
+
+    async def slow():
+        reading.set()
+        await reply.wait()
+        return await console.async_get_alarm_hubs()
+
+    client.async_fire_webhook.side_effect = fire
+    client.async_get_alarm_hubs.side_effect = slow
+    states = []
+    unsub = coordinator.async_add_listener(lambda: states.append(_state(hass)))
+    night = _service(hass, "alarm_arm_night")
+    await asyncio.wait_for(pressed.wait(), 1)
+    read = hass.async_create_task(coordinator.async_refresh())
+    await asyncio.wait_for(reading.wait(), 1)
+
+    answer.set()
+    for _ in range(5):
+        await asyncio.sleep(0)  # the answer is taken in, its own read queued
+    reply.set()
+    await read
+    await night
+    unsub()
+
+    assert states and "armed_away" not in states
     assert _state(hass) == "armed_night"

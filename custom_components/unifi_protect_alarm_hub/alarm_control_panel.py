@@ -55,6 +55,7 @@ from .const import (
 )
 from .coordinator import AlarmHubCoordinator
 from .entity import (
+    ADDING_ENTRY_STATES,
     AlarmHubBaseEntity,
     async_hub_device_ids,
     async_reconcile_on_update,
@@ -92,9 +93,14 @@ _PROFILES = {state.value: profile for profile, state in _STATES.items()}
 
 
 class _Command(NamedTuple):
-    """An arm command this entry sent: its profile, and when crediting it stops."""
+    """An arm command this entry sent.
+
+    Its profile, how many reads of the hub had begun when it was sent, and when
+    crediting it stops (on the event loop's clock).
+    """
 
     profile: str
+    reads_before: int
     deadline: float
 
 
@@ -108,6 +114,10 @@ class _LastCommand:
 
     def __init__(self) -> None:
         self.command: _Command | None = None
+        # Presses are numbered as they are sent, so an answer that comes back
+        # after a later press's can be told from the latest.
+        self.sent = 0
+        self.answered = 0
 
 
 async def async_setup_entry(
@@ -228,6 +238,12 @@ class AlarmHubAlarmPanel(AlarmHubBaseEntity, AlarmControlPanelEntity, RestoreEnt
         command is recent and has not already labelled a spell on this hub;
         otherwise the label stands as it was -- ours from earlier in this spell,
         or none, which reads as the default.
+
+        Only a read that began after the command was sent can be showing what
+        the command did. This runs on every update, and a door
+        opening is one: against a snapshot taken before a disarm, the armed
+        state it still showed took the credit, and the arm that followed read
+        as the default.
         """
         hub = self.hub
         armed = logic.armed_is_on(hub.alarm_hub_armed) if hub else None
@@ -239,6 +255,7 @@ class AlarmHubAlarmPanel(AlarmHubBaseEntity, AlarmControlPanelEntity, RestoreEnt
             armed
             and command is not None
             and command is not self._credited
+            and self.coordinator.data_read > command.reads_before
             and self.coordinator.hass.loop.time() <= command.deadline
         ):
             self._armed_as = command.profile
@@ -268,6 +285,9 @@ class AlarmHubAlarmPanel(AlarmHubBaseEntity, AlarmControlPanelEntity, RestoreEnt
                 f"No webhook Trigger ID is configured to {action}; add one in this"
                 " integration's options (Alarm Manager alarm, Trigger = Webhook)"
             )
+        self._last.sent += 1
+        ticket = self._last.sent
+        reads_before = self.coordinator.reads_begun
         try:
             await self.coordinator.client.async_fire_webhook(trigger_id)
         except AlarmHubAuthError as err:
@@ -282,7 +302,7 @@ class AlarmHubAlarmPanel(AlarmHubBaseEntity, AlarmControlPanelEntity, RestoreEnt
                 # like this. Follow up as if it had acted, so the panel catches
                 # up instead of sitting on the old state while the error says
                 # nothing happened.
-                await self._async_follow_up(profile)
+                await self._async_follow_up(profile, ticket, reads_before)
                 raise HomeAssistantError(
                     f"Could not confirm the request to {action}: UniFi Protect"
                     f" gave no usable answer ({err}). It may still have acted;"
@@ -293,15 +313,30 @@ class AlarmHubAlarmPanel(AlarmHubBaseEntity, AlarmControlPanelEntity, RestoreEnt
                 f" ({err}). Check that the Trigger ID matches an Alarm Manager"
                 " alarm whose Trigger is Webhook"
             ) from err
-        await self._async_follow_up(profile)
+        await self._async_follow_up(profile, ticket, reads_before)
 
-    async def _async_follow_up(self, profile: str | None) -> None:
+    async def _async_follow_up(
+        self, profile: str | None, ticket: int, reads_before: int
+    ) -> None:
         """Record the command, then go and see what the hub did with it."""
+        if (
+            ticket < self._last.answered
+            or self.coordinator.entry.state not in ADDING_ENTRY_STATES
+        ):
+            # Answered after a later press was: that press is what the console
+            # did last, and it has its own follow-up. Or answered after the
+            # entry was unloaded, where a task started now would outlive it.
+            return
+        self._last.answered = ticket
         # A disarm withdraws any arm still waiting to be credited.
         self._last.command = (
             None
             if profile is None
-            else _Command(profile, self.coordinator.hass.loop.time() + ARM_WINDOW)
+            else _Command(
+                profile,
+                reads_before,
+                self.coordinator.hass.loop.time() + ARM_WINDOW,
+            )
         )
         # The newest follow-up is the only one that goes on reading. An older
         # one is superseded rather than cancelled: a cancellation landing inside

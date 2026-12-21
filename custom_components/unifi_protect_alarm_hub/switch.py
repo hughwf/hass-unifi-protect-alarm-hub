@@ -16,6 +16,7 @@ from . import AlarmHubConfigEntry, logic
 from .api import AlarmHubAuthError, AlarmHubConnectionError
 from .coordinator import AlarmHubCoordinator
 from .entity import (
+    ADDING_ENTRY_STATES,
     AlarmHubBaseEntity,
     async_hub_device_ids,
     async_reconcile_on_update,
@@ -214,25 +215,34 @@ class OutputSwitch(AlarmHubBaseEntity, SwitchEntity):
             raise HomeAssistantError(
                 f"Could not reach UniFi Protect to switch {self.entity_id}: {err}"
             ) from err
+        if self.coordinator.entry.state not in ADDING_ENTRY_STATES:
+            # Unloaded while the console was answering. There is nothing left
+            # to show this on, and a timer armed now would outlive the entry.
+            return
         self._drop_optimism()
         self._optimistic_is_on = enable
+        delay, duration = logic.output_timing(self._output) if enable else (0.0, None)
+        # The hub has the window to confirm from when the output is due to
+        # start, and never past when it is due to stop: by then "on" is wrong
+        # whatever was confirmed. A one-second output used to read on for ten.
+        window = (
+            OPTIMISTIC_WINDOW if duration is None else min(OPTIMISTIC_WINDOW, duration)
+        )
         self._optimism_unsub = async_call_later(
-            self.hass, OPTIMISTIC_WINDOW, self._optimism_lapsed
+            self.hass, delay + window, self._optimism_lapsed
         )
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
         # No event reports a relay on every console, and the refresh above can
         # land before the relay has moved: look again once it has.
         self.coordinator.async_schedule_followups()
-        output = self._output
-        timing = (output.delay or 0, output.duration) if output else ()
-        if enable and timing and all(type(ms) in (int, float) for ms in timing):
-            # A timed output drops by itself, and no event says so on every
-            # console: look just after it should have. Milliseconds, and
-            # whatever the JSON held, so anything but a number is left alone.
-            runs = sum(timing) / 1000
-            if 0 < runs <= 3600:
-                self.coordinator.async_schedule_followups((runs + 0.5,))
+        # A delayed output starts by itself and a timed one stops by itself,
+        # and nothing reports either on every console: look just after each.
+        looks = [delay + 0.5] if delay else []
+        if duration is not None:
+            looks.append(delay + duration + 0.5)
+        if looks:
+            self.coordinator.async_schedule_followups(looks)
 
     async def async_will_remove_from_hass(self) -> None:
         """Drop the deadline with the entity, as the base does with its own timer."""

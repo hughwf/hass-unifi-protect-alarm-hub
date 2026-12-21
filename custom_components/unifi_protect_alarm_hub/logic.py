@@ -143,6 +143,25 @@ def output_confirms(output: OutputChannel | None, expected: bool) -> bool:
     return output is not None and output_is_on(output) is expected
 
 
+def _seconds(ms: object) -> float | None:
+    """Milliseconds from the console as seconds, when they are a usable number."""
+    if type(ms) not in (int, float) or not 0 <= ms <= 3_600_000:
+        return None
+    return ms / 1000
+
+
+def output_timing(output: OutputChannel | None) -> tuple[float, float | None]:
+    """Seconds before a commanded output starts, and how long it then stays on.
+
+    The second is None for an output that stays on until it is switched off.
+    The numbers are whatever the JSON held, so one that is not a sensible
+    number of milliseconds is read as absent instead of being scheduled on.
+    """
+    if output is None:
+        return 0.0, None
+    return _seconds(output.delay) or 0.0, _seconds(output.duration) or None
+
+
 def output_name(output: OutputChannel, output_id: int) -> str:
     """Output name, or 'Output {id}' when unnamed."""
     return output.name or f"Output {output_id}"

@@ -171,6 +171,9 @@ CLEAR_CHASE_INTERVAL = 10.0
 # goes back to the poll rather than costing a read every ten seconds for good.
 CLEAR_CHASE_LIMIT = 300.0
 
+# How many event ids are remembered, to know a repeat of one when it arrives.
+SEEN_EVENTS = 256
+
 # The one input type whose return to normal the console does report.
 _INPUT_TYPE_WITH_CLEAR_EVENT = "ENTRY"
 
@@ -208,6 +211,27 @@ def ws_is_healthy(connected_at: float | None, now: float) -> bool:
 def ws_warning_is_rearmed(connected_at: float | None, now: float) -> bool:
     """Whether that connection lasted long enough for its end to be a new outage."""
     return _uptime_at_least(connected_at, now, WS_WARN_REARM_UPTIME)
+
+
+def inputs_named(item: dict[str, Any]) -> frozenset[int] | None:
+    """The inputs a delta is about, when inputs are all it is about.
+
+    None for a delta that carries anything else. An event names one input and
+    says nothing of the rest of the hub, so it cannot stand in for a read of
+    whether the hub is armed (see ``AlarmHubBaseEntity``).
+    """
+    hub = item.get("alarmHub")
+    if (
+        HUB_STATE_KEYS & item.keys() != {"alarmHub"}
+        or not isinstance(hub, dict)
+        or hub.keys() != {"input"}
+        or not isinstance(hub["input"], dict)
+    ):
+        return None
+    try:
+        return frozenset(int(pin) for pin in hub["input"])
+    except (ValueError, TypeError):
+        return None
 
 
 def carries_hub_state(item: dict[str, Any]) -> bool:
@@ -306,7 +330,18 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         self._ws_task: asyncio.Task[None] | None = None
         self._events_task: asyncio.Task[None] | None = None
         self._events_down = False
+        self._events_resume_logged = False
         self._events_connected_at: float | None = None
+        self._seen_events: deque[str] = deque(maxlen=SEEN_EVENTS)
+        # What the delivery being published covers: the inputs a pushed delta
+        # named (see ``inputs_named``), or None for one that covers the hub.
+        self.pushed_inputs: frozenset[int] | None = None
+        # Reads are numbered as their requests go out, and ``data_read`` is the
+        # one the snapshot in ``data`` answered. A command is only answered by
+        # a read that began after it, and a count says so where two clock
+        # readings can be equal.
+        self.reads_begun = 0
+        self.data_read = 0
         self._followup_timers: dict[float, asyncio.TimerHandle] = {}
         self._chase_timer: asyncio.TimerHandle | None = None
         self._chase_since: float | None = None
@@ -357,9 +392,15 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         # queued behind one of them would buy nothing.
         self._notify_pending = False
         self._rest_in_flight = True
+        self.reads_begun += 1
+        this_read = self.reads_begun
         try:
             hubs = await self.client.async_get_alarm_hubs()
         except AlarmHubAuthError as err:
+            if self._shutdown_requested:
+                # Unloaded while this was on the wire. The base class would
+                # start a reauth flow for an entry that is no longer running.
+                raise UpdateFailed(f"Refused after unloading: {err}") from err
             raise ConfigEntryAuthFailed(str(err)) from err
         except AlarmHubConnectionError as err:
             raise UpdateFailed(f"Error talking to UniFi Protect: {err}") from err
@@ -395,6 +436,7 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
             # a cooldown timer armed when the frame arrived: that timer fires
             # while this request still holds the lock, and nothing re-arms it.
             self._pump_notify_read()
+        self.data_read = this_read
         result = replay_deltas(hubs_by_id(hubs), pending)
         self._chase_unreported_clears(result)
         return result
@@ -436,6 +478,8 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
                 delay = BACKOFF_INITIAL
             if ws_warning_is_rearmed(self._events_connected_at, now):
                 self._events_down = False
+            if not self._events_down:
+                self._events_resume_logged = False
             _LOGGER.log(
                 logging.DEBUG if self._events_down else logging.WARNING,
                 "UniFi Protect events WebSocket %s; alarm-hub changes fall back to"
@@ -453,10 +497,15 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         self._events_connected_at = self.hass.loop.time()
         _LOGGER.debug("UniFi Protect events WebSocket connected")
         if self._events_down:
-            _LOGGER.info(
-                "UniFi Protect events WebSocket reconnected; real-time updates resumed"
+            # Said once per outage, like the warning: a console that accepts
+            # the socket and drops it again would otherwise announce a recovery
+            # on every retry.
+            _LOGGER.log(
+                logging.DEBUG if self._events_resume_logged else logging.INFO,
+                "UniFi Protect events WebSocket reconnected; real-time updates resumed",
             )
-            self.hass.async_create_task(self.async_request_refresh())
+            self._events_resume_logged = True
+            self._request_snapshot()
             return
         # The first connect: setup's own snapshot was taken before this socket
         # was listening, and a door opened in between sent its event to nobody.
@@ -471,11 +520,17 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
             return
         hub = (self.data or {}).get(frame["item"]["id"])
         event = frame.get("event")
+        event_id = event["id"] if event else None
+        repeat = event_id is not None and event_id in self._seen_events
+        if event_id is not None and not repeat:
+            self._seen_events.append(event_id)
         if hub is not None:
-            if event and event["input"] not in hub.alarm_hub_inputs:
-                # A delta for an input the hub does not list would mint a zone
-                # out of nothing but a status, and an entity is never removed.
-                # Read the hub and let it say what it has.
+            pins = frame["item"].get("alarmHub", {}).get("input", {})
+            if repeat or any(int(pin) not in hub.alarm_hub_inputs for pin in pins):
+                # Not a delta to apply. An event delivered twice would put back
+                # a status the input has since left. One for an input the hub
+                # does not list would mint a zone out of nothing but a status,
+                # and an entity is never removed. Read the hub instead.
                 item = {k: v for k, v in frame["item"].items() if k != "alarmHub"}
                 frame = {**frame, "item": item}
             self._on_ws_frame(frame)
@@ -486,10 +541,12 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
             self._request_snapshot_promptly()
         self._chase_since = None
         self.async_schedule_followups()
-        if event and event["new"]:
-            self.hass.bus.async_fire(
-                EVENT_ALARM_HUB, {k: v for k, v in event.items() if k != "new"}
-            )
+        if event and event["new"] and not repeat:
+            data = {k: v for k, v in event.items() if k != "new"}
+            if hub is None:
+                # The id was not a hub's: a linked camera's, most likely.
+                data["hub_id"] = None
+            self.hass.bus.async_fire(EVENT_ALARM_HUB, data)
 
     @callback
     def async_schedule_followups(
@@ -519,14 +576,21 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         """Book another read while this snapshot shows a clear nobody will report."""
         if not clear_goes_unreported(hubs.values()):
             self._chase_since = None
+            if self._chase_timer is not None:
+                self._chase_timer.cancel()
+                self._chase_timer = None
             return
-        now = self.hass.loop.time()
         if self._chase_since is None:
-            self._chase_since = now
+            self._chase_since = self.hass.loop.time()
+        self._book_chase()
+
+    @callback
+    def _book_chase(self) -> None:
         if (
             self._shutdown_requested
             or self._chase_timer is not None
-            or now - self._chase_since > CLEAR_CHASE_LIMIT
+            or self._chase_since is None
+            or self.hass.loop.time() - self._chase_since > CLEAR_CHASE_LIMIT
         ):
             return
         self._chase_timer = self.hass.loop.call_later(CLEAR_CHASE_INTERVAL, self._chase)
@@ -534,6 +598,10 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
     @callback
     def _chase(self) -> None:
         self._chase_timer = None
+        # The next one is booked before this one is answered. Left to the reply,
+        # a single read that failed ended the chase, and the input then waited
+        # for the poll.
+        self._book_chase()
         self._request_snapshot_promptly()
 
     @callback
@@ -634,7 +702,7 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         # nothing, and that is what ``_publish`` fixed: the delta path used to
         # call ``async_set_updated_data``, which cancels the debouncer without
         # going near the console.
-        self.hass.async_create_task(self.async_request_refresh())
+        self._request_snapshot()
 
     @callback
     def _on_ws_frame(self, frame: dict[str, Any]) -> None:
@@ -727,7 +795,7 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
                 # that stopped being an alarm hub goes away instead of staying
                 # live and reporting until a poll drops it.
                 del hubs[hub_id]
-            self._publish(hubs)
+            self._publish(hubs, inputs_named(item))
             return
         if "alarmHub" not in item and "state" not in item:
             # The frame said nothing about hub state at all, so there was never
@@ -777,8 +845,15 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
 
     @callback
     def _request_snapshot(self) -> None:
-        """Ask for a full REST snapshot, debounced, for a frame we cannot apply."""
-        self.hass.async_create_task(self.async_request_refresh())
+        """Ask for a full REST snapshot, debounced, for a frame we cannot apply.
+
+        A task of the entry, as the notification read is: unloading cancels a
+        request still on the wire, whose reply would otherwise land on an
+        unloaded entry and, if it was a 401, start a reauth flow for one.
+        """
+        self.entry.async_create_background_task(
+            self.hass, self.async_request_refresh(), name=f"{DOMAIN}_resync"
+        )
 
     @callback
     def _request_snapshot_promptly(self) -> None:
@@ -922,7 +997,9 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         return True
 
     @callback
-    def _publish(self, hubs: dict[str, AlarmHub]) -> None:
+    def _publish(
+        self, hubs: dict[str, AlarmHub], inputs: frozenset[int] | None = None
+    ) -> None:
         """Publish pushed state to entities without disturbing the poll schedule.
 
         Deliberately not ``async_set_updated_data``: that re-arms the
@@ -948,7 +1025,11 @@ class AlarmHubCoordinator(DataUpdateCoordinator[dict[str, AlarmHub]]):
         reading rather than stranding it on screen.
         """
         self.data = hubs
-        self.async_update_listeners()
+        self.pushed_inputs = inputs
+        try:
+            self.async_update_listeners()
+        finally:
+            self.pushed_inputs = None
 
     async def async_shutdown(self) -> None:
         """Cancel the WS task and shut the coordinator down cleanly."""
