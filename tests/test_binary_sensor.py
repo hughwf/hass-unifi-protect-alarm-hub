@@ -12,16 +12,21 @@ import pytest
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.unifi_protect_alarm_hub.const import DOMAIN
+from custom_components.unifi_protect_alarm_hub.const import DOMAIN, SCAN_INTERVAL
 from platform_common import (  # noqa: F401  (unload_entries is an autouse fixture)
     MAC,
     FakeConsole,
+    add_entry,
+    advance,
     entity_ids,
+    hub_devices,
     hub_frame,
     hub_json,
     poll,
     published_states,
+    restart,
     setup_integration,
+    start,
     unique_ids,
     unload_entries,
 )
@@ -181,6 +186,68 @@ async def test_a_cover_the_hub_stops_reporting_stops_reading_clear(hass):
     await hass.async_block_till_done()
 
     assert hass.states.get("binary_sensor.alarm_hub_kit_tamper").state == STATE_UNKNOWN
+
+
+async def test_a_tamper_alert_left_uncleared_does_not_read_as_an_open_cover(hass):
+    """The cover is shut and Protect still holds the alert it raised.
+
+    Reported on the pull request for #5: Protect showed "Cover Status: Closed"
+    while the one Tamper entity, which then followed both, read "Tampering
+    detected". They are two facts, so they are two entities.
+    """
+    payload = hub_json()
+    payload["alarmHub"]["deviceTamperStatus"] = "tampered"
+    console = FakeConsole(payload)
+    entry = await setup_integration(hass, console)
+
+    assert hass.states.get("binary_sensor.alarm_hub_kit_tamper").state == STATE_OFF
+    alert = "binary_sensor.alarm_hub_kit_tamper_alert"
+    assert hass.states.get(alert).state == STATE_ON
+
+    console.payloads[0]["alarmHub"]["deviceTamperStatus"] = "restored"
+    await poll(hass, entry)
+
+    assert hass.states.get(alert).state == STATE_OFF
+
+
+async def test_a_hub_that_reports_no_tamper_alert_gets_no_entity_for_one(hass):
+    """``deviceTamperStatus`` is null on a hub that has never raised one.
+
+    An entity stuck at ``unknown`` on every such hub would be noise; it is
+    created when the console first reports a status, like the battery sensors.
+    """
+    payload = hub_json()
+    payload["alarmHub"]["deviceTamperStatus"] = None
+    console = FakeConsole(payload)
+    entry = await setup_integration(hass, console)
+    alert = "binary_sensor.alarm_hub_kit_tamper_alert"
+    assert hass.states.get(alert) is None
+
+    console.payloads[0]["alarmHub"]["deviceTamperStatus"] = "tampered"
+    await poll(hass, entry)
+
+    assert hass.states.get(alert).state == STATE_ON
+
+
+async def test_a_tamper_alert_the_console_stops_reporting_reads_clear(hass):
+    """Whether clearing an alert leaves ``restored`` or null has not been seen.
+
+    Either way the entity has to say the alert is gone, and still be there
+    after a restart rather than left behind as a row nothing provides.
+    """
+    payload = hub_json()
+    payload["alarmHub"]["deviceTamperStatus"] = "tampered"
+    console = FakeConsole(payload)
+    entry = await setup_integration(hass, console)
+    alert = "binary_sensor.alarm_hub_kit_tamper_alert"
+    assert hass.states.get(alert).state == STATE_ON
+
+    console.payloads[0]["alarmHub"]["deviceTamperStatus"] = None
+    await poll(hass, entry)
+    assert hass.states.get(alert).state == STATE_OFF
+
+    await restart(hass, entry, FakeConsole(console.payloads[0]))
+    assert hass.states.get(alert).state == STATE_OFF
 
 
 async def test_a_zone_the_hub_reports_as_disabled_is_created_disabled(hass):
@@ -414,3 +481,47 @@ async def test_re_typing_a_zone_moves_its_device_class(hass):
         ]
         == "motion"
     )
+
+
+async def test_a_zone_says_whether_protect_has_it_enabled(hass):
+    console = FakeConsole(hub_json())
+    await setup_integration(hass, console)
+    zone = next(
+        state
+        for state in hass.states.async_all("binary_sensor")
+        if "input_type" in state.attributes
+    )
+    assert zone.attributes["enabled"] == "on"
+
+
+async def test_renaming_the_hub_in_protect_renames_its_device(hass, freezer):
+    console = FakeConsole(hub_json())
+    entry = await setup_integration(hass, console)
+    console.payloads[0]["name"] = "Barn Hub"
+
+    await advance(hass, freezer, SCAN_INTERVAL.total_seconds() + 1)
+
+    assert [device.name for device in hub_devices(hass, entry)] == ["Barn Hub"]
+
+
+async def test_the_rename_does_not_depend_on_an_entity_being_enabled(hass, freezer):
+    """The rename used to ride on the Connectivity sensor, a diagnostic entity.
+
+    Someone who disabled it kept the device name the hub had when it was added.
+    """
+    entry = add_entry(hass)
+    er.async_get(hass).async_get_or_create(
+        "binary_sensor",
+        DOMAIN,
+        f"{MAC}_connectivity",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    console = FakeConsole(hub_json())
+    await start(hass, entry, console)
+    console.payloads[0]["name"] = "Barn Hub"
+
+    await advance(hass, freezer, SCAN_INTERVAL.total_seconds() + 1)
+
+    assert hass.states.get("binary_sensor.alarm_hub_kit_connectivity") is None
+    assert [device.name for device in hub_devices(hass, entry)] == ["Barn Hub"]

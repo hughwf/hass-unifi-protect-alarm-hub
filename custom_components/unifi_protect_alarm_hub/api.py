@@ -18,8 +18,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -30,15 +32,37 @@ _LOGGER = logging.getLogger(__name__)
 # modelKey of an Alarm Hub on the Protect devices WebSocket.
 _ALARM_HUB_MODEL_KEY = "linkstation"
 
-# WebSocket feeds, tried in this order. Protect 7.4 added ``/subscribe/updates``,
-# which sends the same messages for just the model keys asked for (the key is
-# spelled ``linkStation`` in the query, ``linkstation`` in the messages). On 7.4
-# the older all-device feed connects and then stays silent (#5). A console
-# before 7.4 does not have the new path, and the client falls back to the old
-# one. 7.3.74 does not refuse the upgrade for it: it accepts the socket, sends
-# one text frame and closes with this code.
+# Device feeds, tried in this order. Protect 7.4 added ``/subscribe/updates``,
+# which sends device messages for just the model keys asked for (the key is
+# spelled ``linkStation`` in the query, ``linkstation`` in the messages). A
+# console before 7.4 does not have that path, and the client falls back to the
+# all-device feed, which is where those consoles report a hub. 7.3.74 does not
+# refuse the upgrade: it accepts the socket, sends one text frame and closes
+# with one of the codes below. On 7.4 both feeds connect and neither mentions
+# a hub (#5); its changes come from ``_EVENTS_WS_PATH``.
 _WS_PATHS = ("/v1/subscribe/updates?modelKeys=linkStation", "/v1/subscribe/devices")
-_WS_CLOSE_NOT_FOUND = 4404
+# Close codes that say the console will not serve this path: 4404 where the
+# endpoint does not exist (7.3), 4422 and 4500 where it rejects ``modelKeys``.
+_WS_CLOSE_REFUSED = frozenset({4404, 4422, 4500})
+# A refusal comes at once. The same code from a socket that has been up longer
+# than this (seconds) is a console restarting, and must not demote it for good.
+_WS_REFUSAL_WINDOW = 5.0
+# How long a 4422 or a 4500 is believed (seconds). A console can close a socket
+# with one while it is still starting, and only asking again tells that from a
+# feed it does not serve. "Not found", as a 404 or a 4404, is believed for good.
+_WS_REFUSAL_RETRY = 3600.0
+
+# Where Protect 7.4 reports alarm-hub input changes (#5). Neither device feed
+# mentions a hub there any more: a door opening arrives only as an event of
+# type ``alarmHubEntryOpened`` (``alarmHubEntryClosed``, ``alarmHubMotion``...)
+# that names the hub, captured on 7.4.119.
+_EVENTS_WS_PATH = "/v1/subscribe/events"
+_ALARM_HUB_EVENT_PREFIX = "alarmHub"
+# The events whose ``metadata.pin`` is an input, as captured. Others (a relay
+# switching, tamper, battery) may number something else, so they only notify.
+_INPUT_EVENT_TYPES = frozenset(
+    {"alarmHubEntryOpened", "alarmHubEntryClosed", "alarmHubMotion"}
+)
 
 # The console is on the LAN and these endpoints return small JSON documents, so
 # a healthy call lands in well under a second. aiohttp's default (total=300) is
@@ -57,7 +81,7 @@ WS_CONNECT_TIMEOUT = 10.0
 # Seconds between WebSocket pings. aiohttp sends none by default, so a socket
 # that died without a close frame (console reboot, NAT idle timeout) leaves the
 # reader blocked forever: no exception, no reconnect, and updates silently fall
-# back to five-minute polling. Pinging turns that into an error we can act on.
+# back to 30-second polling. Pinging turns that into an error we can act on.
 WS_HEARTBEAT = 30.0
 
 # Close codes that mean the console shut the socket down on purpose: 1000, 1001,
@@ -80,7 +104,7 @@ def alarm_hub_frame(raw: str) -> dict[str, Any] | None:
     """
     try:
         data = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -92,6 +116,84 @@ def alarm_hub_frame(raw: str) -> dict[str, Any] | None:
     return data
 
 
+def alarm_hub_event_frame(raw: str) -> dict[str, Any] | None:
+    """Turn an events-WS text frame about an alarm hub into a devices-style frame.
+
+    The result is an ``update`` for the hub, shaped like the frames the devices
+    feed used to send, so the coordinator handles both the same way. Where the
+    event is new and names the input and its new status (``metadata.pin`` and
+    ``metadata.status``, as every captured one does) the frame carries that as
+    a delta, which lands at once and cannot lose a short pulse to a slow read;
+    where it does not, the frame is a bare notification and the hub is read
+    back. Returns None for every other event (cameras send most of them) and
+    for malformed JSON.
+
+    The hub's id is ``metadata.deviceId``. ``device`` is the camera's id when
+    the input has a camera linked, so it is only the fallback.
+    """
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    item = data.get("item") if isinstance(data, dict) else None
+    if not isinstance(item, dict) or item.get("modelKey") != "event":
+        return None
+    event_type = item.get("type")
+    if not isinstance(event_type, str) or not event_type.startswith(
+        _ALARM_HUB_EVENT_PREFIX
+    ):
+        return None
+    metadata = item.get("metadata")
+    hub_id = _metadata_text(metadata, "deviceId") or item.get("device")
+    if not isinstance(hub_id, str):
+        return None
+    frame_item: dict[str, Any] = {"id": hub_id, "modelKey": _ALARM_HUB_MODEL_KEY}
+    pin = _pin_number(_metadata_text(metadata, "pin"))
+    status = _metadata_text(metadata, "status")
+    # Only a new event carries its status as a delta. Every captured one is an
+    # ``add``; an ``update`` to an event already seen would re-apply a status
+    # the input may have left, so it is a notification and the hub is read.
+    is_new = data.get("type") == "add"
+    if is_new and event_type in _INPUT_EVENT_TYPES and pin is not None and status:
+        frame_item["alarmHub"] = {"input": {str(pin): {"status": status}}}
+    return {
+        "type": "update",
+        "item": frame_item,
+        # What the console said, for the event bus: a glass-break or a button
+        # press may never show in a read at all.
+        "event": {
+            "id": item.get("id") if isinstance(item.get("id"), str) else None,
+            "new": is_new,
+            "type": event_type,
+            "hub_id": hub_id,
+            # The console's own word for it. An input on the events captured;
+            # what it numbers on a relay or a tamper event has not been seen.
+            "pin": pin,
+            "status": status,
+        },
+    }
+
+
+def _pin_number(text: str | None) -> int | None:
+    """An event's ``pin`` as a number, or None when it is not plausibly one.
+
+    Bounded before it is converted: ``int`` refuses a long enough run of digits
+    with a ValueError, and one frame must not be able to end the subscription.
+    """
+    if text and text.isascii() and text.isdecimal() and len(text) <= 4:
+        return int(text)
+    return None
+
+
+def _metadata_text(metadata: Any, key: str) -> str | None:
+    """``metadata[key]["text"]`` of an event when it is a non-empty string."""
+    try:
+        text = metadata[key]["text"]
+    except (KeyError, TypeError, IndexError):
+        return None
+    return text if isinstance(text, str) and text else None
+
+
 def frame_model_key(raw: str) -> str | None:
     """The ``modelKey`` a devices-WS text frame names, or None if it names none.
 
@@ -101,7 +203,7 @@ def frame_model_key(raw: str) -> str | None:
     """
     try:
         key = json.loads(raw)["item"]["modelKey"]
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, RecursionError):
         return None
     return key if isinstance(key, str) else None
 
@@ -147,7 +249,17 @@ class AlarmHubAuthError(Exception):
 
 
 class AlarmHubConnectionError(Exception):
-    """Network failure or non-auth error talking to the console."""
+    """Network failure or non-auth error talking to the console.
+
+    ``status`` is the HTTP status when the console answered with one, and None
+    when it never answered. For a command these are not the same failure: a 4xx
+    is the console saying no, while a 5xx or no answer at all leaves the outcome
+    unknown.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class AlarmHubApiClient:
@@ -164,7 +276,7 @@ class AlarmHubApiClient:
         self._headers = {"X-API-KEY": api_key}
         # Set once this console has shown it lacks the 7.4 updates feed, so a
         # reconnect goes straight to the feed that works.
-        self._updates_feed_missing = False
+        self._skip_updates_feed_until = 0.0
         self._session = session
 
     async def _request(
@@ -184,8 +296,10 @@ class AlarmHubApiClient:
             ) as resp:
                 if resp.status in (401, 403):
                     raise AlarmHubAuthError(f"Auth failed ({resp.status})")
-                if resp.status >= 400:
-                    raise AlarmHubConnectionError(f"HTTP {resp.status} from {path}")
+                if resp.status >= 300:
+                    raise AlarmHubConnectionError(
+                        f"HTTP {resp.status} from {path}", resp.status
+                    )
                 if resp.status == 204 or not parse_body:
                     return None
                 return await resp.json()
@@ -242,6 +356,28 @@ class AlarmHubApiClient:
             json={"enable": enable},
         )
 
+    async def async_fire_webhook(self, trigger_id: str) -> None:
+        """Fire an Alarm Manager alarm whose Trigger is Webhook.
+
+        This is how the hub is armed and disarmed under the Global Alarm
+        Manager, where the Integration API will not set the arm profile
+        itself: the alarm is configured in Protect with Action = Arm (a profile)
+        or Disarm, and this call is the thing that trips it. The id is quoted
+        because it is user-typed and lands in a URL path -- a stray ``/`` or
+        ``?`` must not be able to address a different endpoint with the key.
+
+        A redirect is refused, not followed. This API never issues one, so a
+        3xx is something else answering; aiohttp would turn the POST into a GET
+        of wherever it points, carry X-API-KEY along even to another host, and
+        hand back that page's 200 as the command having worked.
+        """
+        await self._request(
+            "POST",
+            f"/v1/alarm-manager/webhook/{quote(trigger_id, safe='')}",
+            parse_body=False,
+            allow_redirects=False,
+        )
+
     async def async_subscribe_devices(
         self,
         on_alarm_hub_frame: Callable[[dict[str, Any]], None],
@@ -261,7 +397,8 @@ class AlarmHubApiClient:
         reconnect loop can tell "this key is dead" from "the link broke, try
         again" — retrying a revoked key forever is the failure this prevents.
         """
-        paths = _WS_PATHS[1:] if self._updates_feed_missing else _WS_PATHS
+        now = asyncio.get_running_loop().time()
+        paths = _WS_PATHS[1:] if now < self._skip_updates_feed_until else _WS_PATHS
         try:
             for path in paths:
                 last = path == paths[-1]
@@ -275,15 +412,24 @@ class AlarmHubApiClient:
                         ) as ws,
                     ):
                         connect_deadline.reschedule(None)
+                        opened = asyncio.get_running_loop().time()
                         _LOGGER.debug("Devices WebSocket: subscribed to %s", path)
                         if on_connected is not None:
                             _isolate("connect", on_connected)
                         try:
                             await self._read_frames(ws, on_alarm_hub_frame)
                         except AlarmHubConnectionError:
-                            if last or ws.close_code != _WS_CLOSE_NOT_FOUND:
+                            lived = asyncio.get_running_loop().time() - opened
+                            if (
+                                last
+                                or ws.close_code not in _WS_CLOSE_REFUSED
+                                or lived > _WS_REFUSAL_WINDOW
+                            ):
                                 raise
                             refusal = f"close code {ws.close_code}"
+                            believed = (
+                                math.inf if ws.close_code == 4404 else _WS_REFUSAL_RETRY
+                            )
                         else:
                             return
                 except aiohttp.WSServerHandshakeError as err:
@@ -293,7 +439,10 @@ class AlarmHubApiClient:
                     if err.status != 404 or last:
                         raise
                     refusal = f"status {err.status}"
-                self._updates_feed_missing = True
+                    believed = math.inf
+                self._skip_updates_feed_until = (
+                    asyncio.get_running_loop().time() + believed
+                )
                 _LOGGER.debug(
                     "Devices WebSocket: console does not serve %s (%s), using"
                     " the older feed",
@@ -314,10 +463,45 @@ class AlarmHubApiClient:
             # bare RuntimeError the REST path sees. See ``_request``.
             raise AlarmHubConnectionError(f"Session unusable: {err}") from err
 
+    async def async_subscribe_events(
+        self,
+        on_alarm_hub_frame: Callable[[dict[str, Any]], None],
+        on_connected: Callable[[], None] | None = None,
+    ) -> None:
+        """Listen on the events WebSocket for alarm-hub events.
+
+        Calls ``on_alarm_hub_frame`` with a hub notification (see
+        ``alarm_hub_event_frame``) for each one, and ``on_connected`` once the
+        socket is up. Returns when the console closed
+        the socket gracefully and raises ``AlarmHubConnectionError`` for every
+        other ending. A rejected key is not told apart here: the devices
+        subscription sees the same rejection and asks for a new key.
+        """
+        try:
+            async with (
+                asyncio.timeout(WS_CONNECT_TIMEOUT) as connect_deadline,
+                self._session.ws_connect(
+                    f"{self._base}{_EVENTS_WS_PATH}",
+                    headers=self._headers,
+                    heartbeat=WS_HEARTBEAT,
+                ) as ws,
+            ):
+                connect_deadline.reschedule(None)
+                _LOGGER.debug("Events WebSocket: subscribed to %s", _EVENTS_WS_PATH)
+                if on_connected is not None:
+                    _isolate("connect", on_connected)
+                await self._read_frames(
+                    ws, on_alarm_hub_frame, alarm_hub_event_frame, "Events"
+                )
+        except (aiohttp.ClientError, TimeoutError, RuntimeError) as err:
+            raise AlarmHubConnectionError(str(err) or type(err).__name__) from err
+
     async def _read_frames(
         self,
         ws: aiohttp.ClientWebSocketResponse,
         on_alarm_hub_frame: Callable[[dict[str, Any]], None],
+        parse: Callable[[str], dict[str, Any] | None] = alarm_hub_frame,
+        feed: str = "Devices",
     ) -> None:
         """Drain the socket until it ends, raising unless the end was graceful."""
         seen_model_keys: set[str | None] = set()
@@ -331,11 +515,12 @@ class AlarmHubApiClient:
                     if model_key not in seen_model_keys:
                         seen_model_keys.add(model_key)
                         _LOGGER.debug(
-                            "Devices WebSocket: first frame with modelKey=%r"
+                            "%s WebSocket: first frame with modelKey=%r"
                             " on this connection",
+                            feed,
                             model_key,
                         )
-                frame = alarm_hub_frame(msg.data)
+                frame = parse(msg.data)
                 if frame is not None:
                     # Logged before anything interprets it, and this is the line
                     # that settled what a frame contains. The delta path was
@@ -371,7 +556,8 @@ class AlarmHubApiClient:
                 # and no modelKey line ever (#5).
                 seen_other_types.add(msg.type)
                 _LOGGER.debug(
-                    "Devices WebSocket: first %s frame on this connection",
+                    "%s WebSocket: first %s frame on this connection",
+                    feed,
                     msg.type.name,
                 )
         reason = ws_close_reason(ws.close_code, ws.exception())

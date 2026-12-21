@@ -26,9 +26,11 @@ from custom_components.unifi_protect_alarm_hub.api import (
     AlarmHubAuthError,
     AlarmHubConnectionError,
 )
-from custom_components.unifi_protect_alarm_hub.const import DOMAIN
+from custom_components.unifi_protect_alarm_hub.const import DOMAIN, EVENT_ALARM_HUB
 from custom_components.unifi_protect_alarm_hub.coordinator import (
     BACKOFF_CAP,
+    CLEAR_CHASE_LIMIT,
+    EVENT_FOLLOWUP_DELAYS,
     FALLBACK_RESYNC_INTERVAL,
     HUB_STATE_KEYS,
     MAX_PENDING_DELTAS,
@@ -588,7 +590,7 @@ async def test_a_frame_with_no_state_in_it_costs_one_read_per_cooldown(hass, con
     hardware settled it the other way round: a UP-AlarmHub-Kit reports a door
     with a frame just as empty (see ``_notification``), so there is nothing left
     to tell the two apart by, and guessing "housekeeping" is how every event the
-    console has ended up on the five-minute poll. What keeps housekeeping cheap
+    console has ended up waiting for the poll. What keeps housekeeping cheap
     now is the cooldown rather than a guess.
     """
     housekeeping = {
@@ -966,7 +968,7 @@ async def test_a_notification_is_not_held_by_the_standing_condition_throttle(
     every frame it ever sends, and the five-minute throttle is what stops that
     costing a snapshot each time. A door opening is the opposite kind of thing —
     it happens once and the answer expires — so queueing it behind that clock
-    would put real events up to five minutes late whenever an unrelated console
+    would put real events a whole poll late whenever an unrelated console
     quirk happened to be holding it.
     """
     coord = await console.coordinator()
@@ -1474,7 +1476,7 @@ async def test_the_pending_delta_buffer_is_bounded_and_overflow_forces_a_resync(
 
     Overflow is not free, though: the evicted frame is an edge nobody will
     re-report, and the reply about to be published predates it, so the cache
-    silently goes wrong until a poll up to five minutes away. The request that
+    silently goes wrong until the next poll. The request that
     lost it has to follow itself with a snapshot instead.
     """
     gate = asyncio.Event()
@@ -1737,8 +1739,8 @@ async def test_a_hub_added_or_removed_still_resyncs_at_once(
 ):
     """Rare, discrete events must not queue behind the standing-condition clock.
 
-    One snapshot settles them, and a newly adopted hub showing up in ten seconds
-    rather than five minutes is what someone is standing there waiting for.
+    One snapshot settles them, and a newly adopted hub showing up at once
+    rather than on the next poll is what someone is standing there waiting for.
     """
     coordinator._on_ws_frame(_frame(6, "alarm", hub_id="second-linkstation"))
     await hass.async_block_till_done()
@@ -1944,3 +1946,494 @@ async def test_the_outage_line_says_how_the_socket_ended(hass, coordinator, capl
     assert "closed by the console" in reasons[0]
     assert "rejected the API key (Auth failed (401))" in reasons[1]
     assert "dropped (Connection reset by peer)" in reasons[2]
+
+
+def _hub_event(hub_id: str = "ah1") -> dict:
+    """What ``alarm_hub_event_frame`` makes of an event that names no input."""
+    return {"type": "update", "item": {"id": hub_id, "modelKey": "linkstation"}}
+
+
+def _starts(console, since: float) -> list[float]:
+    """When each read started, in seconds after ``since``, to the tenth."""
+    return [round(start - since, 1) for start in console.starts]
+
+
+async def test_a_hub_event_is_read_at_once_and_again_after_it_settles(hass, console):
+    """Protect 7.4 reports a motion input tripping and never reports it clearing."""
+    coord = await console.coordinator()
+    t0 = hass.loop.time()
+
+    coord._on_hub_event(_hub_event())
+    await console.advance(30.0)
+
+    assert _starts(console, t0) == [0.0, 3.0, 10.0]
+    await coord.async_shutdown()
+
+
+async def test_a_later_event_does_not_postpone_an_earlier_follow_up(hass, console):
+    """Each event keeps its own reads.
+
+    Re-arming on every event lost a motion trip: a door opening at 2s pushed the
+    3s read back, the motion input cleared and tripped again in between, and
+    Home Assistant never saw it clear.
+    """
+    coord = await console.coordinator()
+    t0 = hass.loop.time()
+
+    coord._on_hub_event(_hub_event())
+    await console.advance(2.0)
+    coord._on_hub_event(_hub_event())
+    await console.advance(30.0)
+
+    assert _starts(console, t0) == [0.0, 2.0, 3.0, 5.0, 10.0, 12.0]
+    await coord.async_shutdown()
+
+
+async def test_follow_ups_a_cooldown_apart_share_one_read(hass, console):
+    coord = await console.coordinator()
+
+    coord._on_hub_event(_hub_event())
+    await console.advance(0.2)
+    coord._on_hub_event(_hub_event())
+
+    assert len(coord._followup_timers) == len(EVENT_FOLLOWUP_DELAYS)
+    await coord.async_shutdown()
+
+
+async def test_an_event_naming_the_input_lands_without_a_read(hass, console):
+    """A door that opens and shuts inside one cooldown still shows both edges."""
+    coord = await console.coordinator()
+    seen: list[str | None] = []
+    coord.async_add_listener(
+        lambda: seen.append(coord.data["ah1"].alarm_hub_inputs[6].status)
+    )
+
+    coord._on_hub_event(_frame(6, "alarm"))
+    coord._on_hub_event(_frame(6, "normal"))
+
+    assert seen == ["alarm", "normal"]
+    assert console.reads == 0
+    assert len(coord._followup_timers) == len(EVENT_FOLLOWUP_DELAYS)
+    await coord.async_shutdown()
+
+
+async def test_a_tripped_motion_input_is_read_until_it_clears(hass, console):
+    """No event reports the clear, however long the sensor holds.
+
+    That includes one already tripped when the integration loads, which never
+    had an event to hang a follow-up on.
+    """
+    status = "alarm"
+    coord = await console.coordinator(answer=lambda: [_hub_reporting(4, status)])
+    t0 = hass.loop.time()
+
+    await console.advance(35.0)
+    assert _starts(console, t0) == [10.0, 20.0, 30.0]
+    status = "normal"
+    await console.advance(60.0)
+
+    assert coord.data["ah1"].alarm_hub_inputs[4].status == "normal"
+    assert len(console.starts) == 4
+    await coord.async_shutdown()
+
+
+async def test_an_open_door_is_not_chased(hass, console):
+    """A door left open for hours reports its own closing; it costs nothing."""
+    coord = await console.coordinator(answer=lambda: [_hub_reporting(6, "alarm")])
+
+    await console.advance(60.0)
+
+    assert console.reads == 0
+    await coord.async_shutdown()
+
+
+async def test_shutdown_cancels_every_timer_an_event_armed(hass, console):
+    coord = await console.coordinator(answer=lambda: [_hub_reporting(4, "alarm")])
+    coord._on_hub_event(_hub_event())
+    await _settle(hass)
+    timers = [*coord._followup_timers.values(), coord._chase_timer]
+    reads = console.reads
+
+    await coord.async_shutdown()
+    coord._on_hub_event(_hub_event())
+    await console.advance(30.0)
+
+    assert len(timers) == 3 and all(timer.cancelled() for timer in timers)
+    assert console.reads == reads
+    assert coord._followup_timers == {} and coord._chase_timer is None
+
+
+async def test_an_event_naming_something_else_still_reads_the_hubs(hass, console):
+    """An input with a camera linked can name the camera instead of the hub."""
+    coord = await console.coordinator()
+    t0 = hass.loop.time()
+
+    coord._on_hub_event(_hub_event("camera1"))
+    await console.advance(30.0)
+
+    assert _starts(console, t0) == [0.0, 3.0, 10.0]
+    await coord.async_shutdown()
+
+
+async def test_an_event_for_an_input_the_hub_does_not_list_mints_no_zone(hass, console):
+    """Its delta would create a zone from a status alone, and entities stay.
+
+    Nothing captured numbers an input the hub does not list, but a console that
+    did would leave a "Zone N" entity behind for good. The hub is read instead.
+    """
+    coord = await console.coordinator()
+    t0 = hass.loop.time()
+    frame = _frame(99, "alarm")
+    frame["event"] = {
+        "id": "e1",
+        "new": True,
+        "type": "alarmHubEntryOpened",
+        "hub_id": "ah1",
+        "pin": 99,
+        "status": "alarm",
+    }
+
+    coord._on_hub_event(frame)
+    await console.advance(30.0)
+
+    assert 99 not in coord.data["ah1"].alarm_hub_inputs
+    assert _starts(console, t0) == [0.0, 3.0, 10.0]
+    await coord.async_shutdown()
+
+
+async def test_a_stuck_input_goes_back_to_the_poll(hass, console):
+    """Held is seconds; stuck is a failed sensor, and must not cost 6 reads a minute."""
+    coord = await console.coordinator(answer=lambda: [_hub_reporting(4, "alarm")])
+
+    await console.advance(CLEAR_CHASE_LIMIT + 60.0)
+    chased = console.reads
+    await console.advance(120.0)
+
+    assert 25 <= chased <= 31
+    assert console.reads == chased
+    await coord.async_shutdown()
+
+
+async def test_an_event_restarts_the_chase_for_a_stuck_input(hass, console):
+    coord = await console.coordinator(answer=lambda: [_hub_reporting(4, "alarm")])
+    await console.advance(CLEAR_CHASE_LIMIT + 60.0)
+    reads = console.reads
+
+    coord._on_hub_event(_hub_event())
+    await console.advance(60.0)
+
+    assert console.reads >= reads + 6
+    await coord.async_shutdown()
+
+
+async def test_unloading_the_entry_cancels_a_read_still_on_the_wire(hass):
+    """Its reply would land on an unloaded entry; a 401 in it starts a reauth."""
+    started = asyncio.Event()
+    cancelled = False
+
+    async def _read() -> list[AlarmHub]:
+        nonlocal cancelled
+        if not started.is_set():
+            return [AlarmHub.from_json(HUB_JSON)]
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        return []
+
+    client = MagicMock()
+    client.async_get_alarm_hubs = AsyncMock(side_effect=_read)
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    started.set()
+
+    coord._on_hub_event(_hub_event())
+    await _settle(hass)
+    await coord.entry._async_process_on_unload(hass)
+    await _settle(hass)
+
+    assert cancelled
+    await coord.async_shutdown()
+
+
+class _EventsClient:
+    """A client whose events subscription ends the way each test scripts it."""
+
+    def __init__(self, endings) -> None:
+        self.endings = list(endings)
+        self.calls: list[tuple[Any, Any]] = []
+        self.async_get_alarm_hubs = AsyncMock(
+            return_value=[AlarmHub.from_json(HUB_JSON)]
+        )
+
+    async def async_subscribe_devices(self, on_frame, on_connected=None) -> None:
+        await asyncio.Event().wait()
+
+    async def async_subscribe_events(self, on_frame, on_connected=None) -> None:
+        self.calls.append((on_frame, on_connected))
+        ending = self.endings.pop(0) if self.endings else "hang"
+        if ending == "refuse":
+            raise AlarmHubConnectionError("refused")
+        on_connected()
+        if ending == "last":
+            self.lasts()  # stays up long enough to count as a recovery
+        if ending in ("drop", "last"):
+            raise AlarmHubConnectionError("dropped")
+        if ending == "hang":
+            await asyncio.Event().wait()
+
+
+async def test_the_events_listener_starts_with_the_entry_and_stops_with_it(hass):
+    client = _EventsClient([])
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+
+    coord.start_ws()
+    coord.start_ws()
+    await _settle(hass)
+    task = coord._events_task
+
+    assert client.calls == [(coord._on_hub_event, coord._on_events_connected)]
+    await coord.async_shutdown()
+    assert task.cancelled() and coord._events_task is None
+
+
+async def test_an_events_outage_warns_once_backs_off_and_resyncs(hass, caplog):
+    """On 7.4 this socket is the only real-time signal, so its loss must show."""
+    client = _EventsClient(["refuse", "refuse", "hang"])
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    reads = client.async_get_alarm_hubs.await_count
+    sleeps: list[float] = []
+
+    real_sleep = asyncio.sleep
+
+    async def _sleep(delay: float) -> None:
+        if delay:
+            sleeps.append(delay)
+        await real_sleep(0)
+
+    with (
+        patch.object(coordinator_module.asyncio, "sleep", _sleep),
+        caplog.at_level(logging.DEBUG, logger=coordinator_module.__name__),
+    ):
+        coord.start_ws()
+        await _settle(hass)
+        await hass.async_block_till_done()
+
+    assert sleeps == [1.0, 2.0]
+    outages = [r for r in caplog.records if "events WebSocket dropped" in r.message]
+    assert [r.levelno for r in outages] == [logging.WARNING, logging.DEBUG]
+    assert client.async_get_alarm_hubs.await_count == reads + 1
+    await coord.async_shutdown()
+
+
+async def test_the_first_events_connect_reads_what_setup_could_not_hear(hass):
+    """A door opened between setup's snapshot and this socket told nobody."""
+    client = _EventsClient([])
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    reads = client.async_get_alarm_hubs.await_count
+
+    coord.start_ws()
+    await _settle(hass)
+    await hass.async_block_till_done()
+
+    assert client.async_get_alarm_hubs.await_count == reads + 1
+    await coord.async_shutdown()
+
+
+async def test_a_new_event_is_fired_on_the_bus_and_a_repeat_of_it_is_not(hass, console):
+    coord = await console.coordinator()
+    seen = []
+    hass.bus.async_listen(EVENT_ALARM_HUB, lambda e: seen.append(dict(e.data)))
+    frame = _hub_event()
+    frame["event"] = {
+        "id": "e1",
+        "new": True,
+        "type": "alarmHubGlassBreak",
+        "hub_id": frame["item"]["id"],
+        "pin": 4,
+        "status": "alarm",
+    }
+
+    coord._on_hub_event(frame)
+    frame["event"] = {**frame["event"], "new": False}
+    coord._on_hub_event(frame)
+    await hass.async_block_till_done()
+
+    assert [e["type"] for e in seen] == ["alarmHubGlassBreak"]
+    assert "new" not in seen[0]
+    await coord.async_shutdown()
+
+
+async def test_an_events_connection_that_lasted_restarts_the_backoff(hass):
+    client = _EventsClient(["refuse", "refuse", "close", "refuse", "hang"])
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def _sleep(delay: float) -> None:
+        if delay:
+            sleeps.append(delay)
+        await real_sleep(0)
+
+    with (
+        patch.object(coordinator_module.asyncio, "sleep", _sleep),
+        patch.object(
+            coordinator_module, "ws_is_healthy", lambda at, now: at is not None
+        ),
+    ):
+        coord.start_ws()
+        await _settle(hass)
+        await hass.async_block_till_done()
+
+    # Two refusals ramp 1, 2; the connection that was up resets it; then 1 again
+    # doubles to 2 after the next refusal.
+    assert sleeps == [1.0, 2.0, 1.0, 2.0]
+    await coord.async_shutdown()
+
+
+def _input_event(event_id: str, status: str, zone: int = 6) -> dict:
+    """A new event naming an input, as ``alarm_hub_event_frame`` shapes it."""
+    frame = _frame(zone, status)
+    frame["event"] = {
+        "id": event_id,
+        "new": True,
+        "type": "alarmHubEntryOpened",
+        "hub_id": "ah1",
+        "pin": zone,
+        "status": status,
+    }
+    return frame
+
+
+async def test_an_event_delivered_twice_is_applied_and_fired_once(hass, console):
+    """Whether a console resends an event when it reconnects has not been seen.
+
+    If one does, the first copy is the event. The second would put back a
+    status the input has since left, and fire an automation a second time.
+    """
+    coord = await console.coordinator()
+    fired = []
+    hass.bus.async_listen(EVENT_ALARM_HUB, lambda e: fired.append(e.data["id"]))
+
+    coord._on_hub_event(_input_event("e1", "alarm"))
+    coord._on_hub_event(_input_event("e2", "normal"))
+    coord._on_hub_event(_input_event("e1", "alarm"))
+    await hass.async_block_till_done()
+
+    assert coord.data["ah1"].alarm_hub_inputs[6].status == "normal"
+    # Sorted: a listener that is not a callback runs on a worker thread, so the
+    # order two of them finish in is not the order the events were fired in.
+    assert sorted(fired) == ["e1", "e2"]
+    await coord.async_shutdown()
+
+
+async def test_an_event_that_names_no_hub_we_hold_says_so_on_the_bus(hass, console):
+    """An input with a camera linked can carry the camera's id, not the hub's."""
+    coord = await console.coordinator()
+    seen = []
+    hass.bus.async_listen(EVENT_ALARM_HUB, lambda e: seen.append(dict(e.data)))
+    frame = _hub_event("camera1")
+    frame["event"] = {**_input_event("e1", "alarm")["event"], "hub_id": "camera1"}
+
+    coord._on_hub_event(frame)
+    await hass.async_block_till_done()
+
+    assert [event["hub_id"] for event in seen] == [None]
+    await coord.async_shutdown()
+
+
+async def test_a_chase_read_that_fails_does_not_end_the_chase(hass, console):
+    """The next look was booked by the reply, so one timeout ended them all."""
+    failing = False
+
+    def answer():
+        if failing:
+            raise AlarmHubConnectionError("timed out")
+        return [_hub_reporting(4, "alarm")]
+
+    coord = await console.coordinator(answer=answer)
+    t0 = hass.loop.time()
+
+    failing = True
+    await console.advance(15.0)
+    failing = False
+    await console.advance(10.0)
+
+    assert _starts(console, t0) == [10.0, 20.0]
+    await coord.async_shutdown()
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        ({"alarmHub": {"input": {"6": {"status": "alarm"}}}}, frozenset({6})),
+        (
+            {"id": "ah1", "lastEvent": 1, "alarmHub": {"input": {"6": {}, "7": {}}}},
+            frozenset({6, 7}),
+        ),
+        ({"alarmHub": {"input": {"6": {}}, "armed": "on"}}, None),
+        ({"state": "CONNECTED", "alarmHub": {"input": {"6": {}}}}, None),
+        ({"alarmHub": {"armed": "on"}}, None),
+        ({"lastEvent": 1}, None),
+        ({"alarmHub": {"input": {"x": {}}}}, None),
+        ({"alarmHub": {"input": []}}, None),
+    ],
+)
+def test_a_delta_names_inputs_only_when_inputs_are_all_it_carries(item, expected):
+    assert coordinator_module.inputs_named(item) == expected
+
+
+async def test_a_socket_that_keeps_dropping_announces_one_recovery(hass, caplog):
+    """A console that accepts the events socket and drops it again, repeatedly.
+
+    The outage is warned about once. The recovery was announced at info level
+    on every retry, which is once a minute for as long as it went on.
+    """
+    client = _EventsClient(["refuse", "drop", "drop", "hang"])
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    real_sleep = asyncio.sleep
+
+    async def _sleep(_delay: float) -> None:
+        await real_sleep(0)
+
+    with (
+        patch.object(coordinator_module.asyncio, "sleep", _sleep),
+        caplog.at_level(logging.DEBUG, logger=coordinator_module.__name__),
+    ):
+        coord.start_ws()
+        await _settle(hass)
+        await hass.async_block_till_done()
+
+    resumed = [r for r in caplog.records if "events WebSocket reconnected" in r.message]
+    assert [r.levelno for r in resumed] == [logging.INFO, logging.DEBUG, logging.DEBUG]
+    await coord.async_shutdown()
+
+
+async def test_a_second_outage_announces_its_own_recovery(hass, caplog, freezer):
+    """Once per outage, not once per run of Home Assistant."""
+    client = _EventsClient(["refuse", "last", "hang"])
+    client.lasts = lambda: freezer.tick(WS_WARN_REARM_UPTIME + 1)
+    coord = _make_coordinator(hass, client)
+    await coord.async_refresh()
+    real_sleep = asyncio.sleep
+
+    async def _sleep(_delay: float) -> None:
+        await real_sleep(0)
+
+    with (
+        patch.object(coordinator_module.asyncio, "sleep", _sleep),
+        caplog.at_level(logging.DEBUG, logger=coordinator_module.__name__),
+    ):
+        coord.start_ws()
+        await _settle(hass)
+        await hass.async_block_till_done()
+
+    resumed = [r for r in caplog.records if "events WebSocket reconnected" in r.message]
+    assert [r.levelno for r in resumed] == [logging.INFO, logging.INFO]
+    await coord.async_shutdown()

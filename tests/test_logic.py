@@ -798,3 +798,65 @@ def test_hub_device_name_stays_distinct_when_the_console_gave_none(name):
         == "Alarm Hub AABBCCDDEEFF"
     )
     assert logic.hub_device_name(None, "ah1") == "Alarm Hub ah1"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("tampered", True),
+        ("restored", False),
+        (None, False),
+        ("unknown", None),
+        ("", None),
+    ],
+)
+def test_the_tamper_alert_is_on_only_while_the_console_says_tampered(status, expected):
+    """No status is no alert; a string the console does not document is unknown."""
+    assert logic.tamper_alert_is_on(status) is expected
+
+
+# --- arm profile ---
+
+
+def test_arm_profile_disarmed_and_unknown():
+    assert logic.arm_profile(_hub(alarm_hub_armed="off"), None) == "disarmed"
+    # A profile credited earlier does not outlive the hub saying it is disarmed.
+    assert (
+        logic.arm_profile(_hub(alarm_hub_armed="off"), logic.PROFILE_NIGHT)
+        == "disarmed"
+    )
+    # Unknown, not disarmed: a missing field must not read as "the house is safe".
+    assert logic.arm_profile(_hub(alarm_hub_armed=None), None) is None
+    assert logic.arm_profile(_hub(alarm_hub_armed="bogus"), None) is None
+
+
+def test_arm_profile_is_what_was_armed_from_here_else_the_default():
+    hub = _hub(alarm_hub_armed="on")
+    assert logic.arm_profile(hub, logic.PROFILE_NIGHT) == "armed_night"
+    assert logic.arm_profile(hub, None) == "armed_away"
+    assert logic.arm_profile(hub, None, default=logic.PROFILE_NIGHT) == "armed_night"
+
+
+@pytest.mark.parametrize(
+    ("delay", "duration", "expected"),
+    [
+        (None, None, (0.0, None)),
+        (0, 15000, (0.0, 15.0)),
+        (15000, 5000, (15.0, 5.0)),
+        (2000, None, (2.0, None)),
+        (None, 0, (0.0, None)),
+        ("5", 1000, (0.0, 1.0)),
+        (True, 1000, (0.0, 1.0)),
+        (-1, 1000, (0.0, 1.0)),
+        (0, 3_600_001, (0.0, None)),
+        (0, float("nan"), (0.0, None)),
+        (0, float("inf"), (0.0, None)),
+    ],
+)
+def test_output_timing_reads_only_sensible_milliseconds(delay, duration, expected):
+    """Whatever the JSON held arrives here, and a timer is booked on the result."""
+    assert logic.output_timing(_output(delay=delay, duration=duration)) == expected
+
+
+def test_an_output_the_hub_no_longer_lists_has_no_timing():
+    assert logic.output_timing(None) == (0.0, None)

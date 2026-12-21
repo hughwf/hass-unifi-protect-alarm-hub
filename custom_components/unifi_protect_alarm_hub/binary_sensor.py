@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+from homeassistant.components.binary_sensor import DOMAIN as BINARY_SENSOR_DOMAIN
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import AlarmHubConfigEntry, logic
+from .const import DOMAIN
 from .coordinator import AlarmHubCoordinator
 from .entity import (
     AlarmHubBaseEntity,
     async_hub_device_ids,
     async_reconcile_on_update,
+    async_sync_device_names,
 )
 from .logic import HubDeviceIds
 from .models import AlarmHub, InputZone
@@ -34,6 +38,7 @@ async def async_setup_entry(
     """
     coordinator: AlarmHubCoordinator = entry.runtime_data
     devices = async_hub_device_ids(hass, entry)
+    registry = er.async_get(hass)
 
     @callback
     def _build(hub_id: str, hub: AlarmHub) -> list[BinarySensorEntity]:
@@ -48,11 +53,21 @@ async def async_setup_entry(
             )
         if hub.alarm_hub_cover is not None:
             entities.append(TamperBinarySensor(coordinator, devices, hub_id))
+        # A hub that has never raised a tamper alert reports null, and an
+        # entity for it would be noise. Once one exists it is kept through a
+        # status that goes back to null, restarts included.
+        alert = TamperAlertBinarySensor(coordinator, devices, hub_id)
+        if hub.alarm_hub_device_tamper is not None or registry.async_get_entity_id(
+            BINARY_SENSOR_DOMAIN, DOMAIN, alert.unique_id
+        ):
+            entities.append(alert)
         if hub.alarm_hub_battery is not None:
             entities.append(BatteryConnectionBinarySensor(coordinator, devices, hub_id))
         return entities
 
     async_reconcile_on_update(entry, coordinator, devices, async_add_entities, _build)
+    # After the line above, which is what teaches ``devices`` the hubs.
+    async_sync_device_names(hass, entry, coordinator, devices)
 
 
 class _ZoneBase(AlarmHubBaseEntity, BinarySensorEntity):
@@ -91,6 +106,10 @@ class _ZoneBase(AlarmHubBaseEntity, BinarySensorEntity):
     @property
     def available(self) -> bool:
         return super().available and self._zone is not None
+
+    def _vouched_for(self, inputs: frozenset[int] | None) -> bool:
+        """A pushed change vouches for the input it names, and for no other."""
+        return inputs is None or self._zone_id in inputs
 
 
 class ZoneBinarySensor(_ZoneBase):
@@ -138,6 +157,9 @@ class ZoneBinarySensor(_ZoneBase):
             "input_type": zone.input_type,
             "last_triggered_at": zone.last_triggered_at,
             "camera_id": zone.camera_id,
+            # ``off`` is a zone switched off in Protect: it takes no part in
+            # an alarm there, whatever its contact reads here.
+            "enabled": zone.enable,
         }
 
 
@@ -180,6 +202,31 @@ class TamperBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
     def is_on(self) -> bool | None:
         hub = self.hub
         return logic.cover_is_on(hub.alarm_hub_cover) if hub else None
+
+
+class TamperAlertBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
+    """The console's tamper alert, which outlives the open cover that raised it.
+
+    Kept apart from ``TamperBinarySensor`` because the two disagree on purpose:
+    Protect shows the cover as closed while the alert is still waiting to be
+    cleared, and one entity saying "tampering detected" beside that reads as a
+    bug.
+    """
+
+    _attr_device_class = BinarySensorDeviceClass.TAMPER
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_name = "Tamper alert"
+
+    def __init__(
+        self, coordinator: AlarmHubCoordinator, devices: HubDeviceIds, hub_id: str
+    ) -> None:
+        super().__init__(coordinator, devices, hub_id)
+        self._attr_unique_id = logic.entity_unique_id(self._device_id, "tamper_alert")
+
+    @property
+    def is_on(self) -> bool | None:
+        hub = self.hub
+        return logic.tamper_alert_is_on(hub.alarm_hub_device_tamper) if hub else None
 
 
 class ArmedBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):

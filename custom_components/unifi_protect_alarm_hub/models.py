@@ -301,6 +301,9 @@ class AlarmHub:
     alarm_hub_armed: str | None
     alarm_hub_battery: Battery | None
     alarm_hub_cover: Cover | None
+    # ``tampered`` / ``restored``: the console's tamper alert, which stays
+    # ``tampered`` after the cover closes until it is cleared in Protect.
+    alarm_hub_device_tamper: str | None = None
     # ``frozen`` makes the dataclass generate __hash__ from the compared fields,
     # and a dict is unhashable, so the two zone maps are kept out of it: identity
     # and the scalar state carry the hash while equality still compares
@@ -340,6 +343,9 @@ class AlarmHub:
             if isinstance(battery, dict)
             else None,
             alarm_hub_cover=Cover.from_json(cover) if isinstance(cover, dict) else None,
+            alarm_hub_device_tamper=hub.get("deviceTamperStatus")
+            if isinstance(hub.get("deviceTamperStatus"), str)
+            else None,
             alarm_hub_inputs=_int_keyed(hub.get("input"), InputZone.from_json),
             alarm_hub_outputs=_int_keyed(hub.get("output"), OutputChannel.from_json),
             raw=data,

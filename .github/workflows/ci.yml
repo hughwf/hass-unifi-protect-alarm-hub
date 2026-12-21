@@ -1,6 +1,6 @@
 name: CI
 
-# An unfiltered ``push`` ran all four jobs on every branch anyone pushed, and
+# An unfiltered ``push`` ran every job on every branch anyone pushed, and
 # then ran them again when that branch opened a pull request from this same
 # repository -- two identical runs per push, for the whole life of the branch.
 # Branch work is covered from the moment it opens a pull request, and main is
@@ -96,6 +96,42 @@ jobs:
 
           if ha.__version__ != "2025.11.0":
               sys.exit(f"expected Home Assistant 2025.11.0, got {ha.__version__}")
+          print(f"Home Assistant {ha.__version__} confirmed")
+          PY
+      - run: pytest -v
+
+  test-newest-pinned:
+    name: Test (HA 2026.10.4, the newest the test harness pins)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          # Home Assistant 2026.3 and later require Python 3.14.
+          python-version: "3.14"
+      # The two jobs above stop at 2026.2.3, and Home Assistant deprecates
+      # registry calls on its own schedule. Two such calls reached a user's log
+      # on 2026.12 with every job here green, because the version that warns
+      # about them was newer than anything this workflow ran. Its test helpers
+      # raise on a deprecated registry call made from a test, so this job fails
+      # where the others stay quiet.
+      #
+      # 0.13.375 is the pytest-homeassistant-custom-component release that pins
+      # homeassistant==2026.10.4, the newest it had published when this was
+      # written. habluetooth comes with it for the reason pycares does above:
+      # installed from PyPI without Home Assistant's constraints file, pip picks
+      # a habluetooth that has dropped a name the harness patches at import, and
+      # every test errors before it starts. 7.1.2 is the version that
+      # constraints file names for 2026.10.4.
+      - run: pip install "pytest-homeassistant-custom-component==0.13.375" "pytest-timeout==2.4.0" "habluetooth==7.1.2"
+      - run: |
+          python - <<'PY'
+          import sys
+
+          import homeassistant.const as ha
+
+          if ha.__version__ != "2026.10.4":
+              sys.exit(f"expected Home Assistant 2026.10.4, got {ha.__version__}")
           print(f"Home Assistant {ha.__version__} confirmed")
           PY
       - run: pytest -v

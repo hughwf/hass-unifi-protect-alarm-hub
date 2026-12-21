@@ -13,12 +13,17 @@ from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import EntityPlatform
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.unifi_protect_alarm_hub.api import AlarmHubConnectionError
+from custom_components.unifi_protect_alarm_hub.api import (
+    AlarmHubAuthError,
+    AlarmHubConnectionError,
+)
 from custom_components.unifi_protect_alarm_hub.const import DOMAIN, SCAN_INTERVAL
 from platform_common import (  # noqa: F401  (unload_entries is an autouse fixture)
     MAC,
@@ -44,7 +49,9 @@ from platform_common import (  # noqa: F401  (unload_entries is an autouse fixtu
 )
 
 GARAGE = "binary_sensor.alarm_hub_kit_garage_entry"
-WINDOW = SCAN_INTERVAL.total_seconds()
+# Two polls, the ten seconds each of their requests may take, and five of slack.
+# Literals on purpose: see the test that pins both edges.
+WINDOW = 2 * (SCAN_INTERVAL.total_seconds() + 10) + 5
 
 # The mac a console reports for a hub whose own is not populated yet. Two hubs
 # mid-adoption carry it at once, and it is a perfectly usable-looking string.
@@ -131,12 +138,16 @@ async def test_a_pushed_alarm_is_visible_while_rest_polling_is_failing(hass, fre
     await setup_integration(hass, console)
     console.rest_error = AlarmHubConnectionError("no route")
 
-    for _ in range(2):  # two failed polls, ten minutes of console outage
-        await failed_poll(hass, freezer)
-        # A failed poll is a notification, not a delivery. Counting it as one
-        # would let every entity coast for a further window on the strength of
-        # the REST failure itself.
-        assert hass.states.get(GARAGE).state == STATE_UNAVAILABLE
+    # One failed poll is ridden out: at a 30-second interval a single timeout
+    # must not blink every zone out and fire the automations watching them.
+    await failed_poll(hass, freezer)
+    assert hass.states.get(GARAGE).state == STATE_OFF
+    # A second is an outage, once the time both requests may have taken is up.
+    # A failed poll is a notification, not a delivery: counting it as one would
+    # let every entity coast on the failure itself.
+    await failed_poll(hass, freezer)
+    await advance(hass, freezer, 25)
+    assert hass.states.get(GARAGE).state == STATE_UNAVAILABLE
 
     console.push(zone_frame("alarm"))
     await hass.async_block_till_done()
@@ -144,8 +155,8 @@ async def test_a_pushed_alarm_is_visible_while_rest_polling_is_failing(hass, fre
     assert hass.states.get(GARAGE).state == STATE_ON
 
 
-async def test_a_delivery_stands_for_exactly_one_poll_interval(hass, freezer):
-    """The window is the poll interval, and its *value* is what matters.
+async def test_a_delivery_stands_for_two_polls_and_no_longer(hass, freezer):
+    """The window is two polls and their requests, and its *value* matters.
 
     Written against ``SCAN_INTERVAL`` rather than ``PUSH_FRESHNESS_WINDOW``,
     deliberately: a test that only uses the symbol passes whatever the symbol is
@@ -278,10 +289,10 @@ async def test_a_hub_whose_mac_is_not_a_string_still_gets_its_entities(hass):
     That is inside the entity constructor, so it took the whole platform setup
     down with it and the hub got no entities at all.
     """
-    await setup_integration(hass, FakeConsole(hub_json(mac=["AA", "BB"])))
+    entry = await setup_integration(hass, FakeConsole(hub_json(mac=["AA", "BB"])))
 
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "ah1")})
-    assert device is not None
+    [device] = hub_devices(hass, entry)
+    assert device.identifiers == {(DOMAIN, "ah1")}
     entities = er.async_entries_for_device(er.async_get(hass), device.id)
     assert [entry for entry in entities if entry.unique_id.endswith("_zone_6")]
 
@@ -296,14 +307,15 @@ async def test_two_hubs_without_macs_keep_two_full_sets_of_entities(hass, caplog
     hub's entities were dropped before Home Assistant ever saw them, and there
     was not even a duplicate-unique_id line in the log to notice.
     """
-    await setup_integration(
+    entry = await setup_integration(
         hass,
         FakeConsole(hub_json("ah1", mac="", name="Hall Hub"), hub_json("ah2", mac="")),
     )
 
-    devices = dr.async_get(hass)
-    assert devices.async_get_device(identifiers={(DOMAIN, "ah1")}) is not None
-    assert devices.async_get_device(identifiers={(DOMAIN, "ah2")}) is not None
+    assert [device.identifiers for device in hub_devices(hass, entry)] == [
+        {(DOMAIN, "ah1")},
+        {(DOMAIN, "ah2")},
+    ]
 
     registered = unique_ids(hass)
     for suffix in ("tamper", "armed", "connectivity", "battery_connection", "output_1"):
@@ -629,6 +641,44 @@ async def test_a_row_naming_no_hardware_is_re_filed_under_one_that_does(
     assert hass.states.get(before[f"{filed_as}_zone_6"]).state == STATE_OFF
 
 
+async def test_a_re_filing_the_registry_refuses_leaves_the_row_as_it_was(hass, caplog):
+    """Another config entry already files a device under the hub's mac.
+
+    Whether that is a collision depends on the Home Assistant version: device
+    identifiers were unique across the whole registry until they became unique
+    per config entry. Either answer is fine. What is not fine is half of one,
+    the device under one identity and its entities under the other, so the
+    assertion is that the two agree whichever way the registry ruled.
+    """
+    other = MockConfigEntry(
+        domain=DOMAIN, data={}, disabled_by=ConfigEntryDisabler.USER
+    )
+    other.add_to_hass(hass)
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=other.entry_id, identifiers={(DOMAIN, MAC)}
+    )
+    entry = add_entry(hass)
+    device = as_an_earlier_release_left_it(hass, entry, "")
+
+    await start(hass, entry, FakeConsole(hub_json(mac=MAC)))
+
+    row = dr.async_get(hass).async_get(device.id)
+    [(_, identity)] = row.identifiers
+    assert identity in ("", MAC)
+    if identity == "":
+        # Refused, and said so: this entry goes on to register the hub a second
+        # time, as it did before the migration existed, and only removing the
+        # duplicate entry settles which one is meant.
+        assert "Another config entry already holds a device" in caplog.text
+    filed = {
+        item.unique_id
+        for item in er.async_entries_for_device(
+            er.async_get(hass), device.id, include_disabled_entities=True
+        )
+    }
+    assert filed == {f"{identity}_{suffix}" for _, suffix in RELEASED_ENTITIES}
+
+
 @pytest.mark.parametrize(
     "reports",
     [
@@ -910,3 +960,93 @@ async def test_the_expiry_timer_does_not_outlive_the_entity(hass, freezer):
     await hass.async_block_till_done()
 
     assert armed_call_later_handles(hass) == []
+
+
+async def test_a_pushed_door_does_not_vouch_for_the_rest_of_the_hub(hass, freezer):
+    """On Protect 7.4 an input changing is the only thing the console pushes.
+
+    It rebuilds the hub's object, and that used to count as fresh state for
+    every entity on the hub. With reads failing, a house where doors kept
+    moving held "disarmed" on screen for as long as they did, whatever the hub
+    had done since.
+    """
+    console = FakeConsole(hub_json())
+    await setup_integration(hass, console)
+    console.rest_error = AlarmHubConnectionError("no route")
+    await failed_poll(hass, freezer)
+
+    for status in ("alarm", "normal", "alarm", "normal"):
+        await advance(hass, freezer, 30)
+        console.push(zone_frame(status))
+        await hass.async_block_till_done()
+
+    # The door that kept reporting is live. Nothing has read the hub for more
+    # than the window, so what only a read can say is not.
+    assert hass.states.get(GARAGE).state == STATE_OFF
+    assert hass.states.get("binary_sensor.alarm_hub_kit_armed").state == (
+        STATE_UNAVAILABLE
+    )
+    assert hass.states.get("binary_sensor.alarm_hub_kit_hallway").state == (
+        STATE_UNAVAILABLE
+    )
+
+
+async def test_unloading_cancels_a_resync_still_on_the_wire(hass):
+    """Its reply would land on an unloaded entry, and a 401 in it asks for a key."""
+    console = FakeConsole(hub_json())
+    entry = await setup_integration(hass, console)
+    coordinator = entry.runtime_data
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def hang():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    coordinator.client.async_get_alarm_hubs.side_effect = hang
+    coordinator._request_snapshot()
+    await asyncio.wait_for(started.wait(), 1)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert cancelled.is_set()
+
+
+async def test_a_key_refused_after_unload_does_not_ask_for_a_new_one(hass):
+    """A service call awaits its own read, which unloading does not cancel."""
+    console = FakeConsole(hub_json())
+    entry = await setup_integration(hass, console)
+    coordinator = entry.runtime_data
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def refuse_late():
+        started.set()
+        await gate.wait()
+        raise AlarmHubAuthError("revoked")
+
+    coordinator.client.async_get_alarm_hubs.side_effect = refuse_late
+    read = hass.async_create_task(coordinator.async_refresh())
+    await asyncio.wait_for(started.wait(), 1)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    gate.set()
+    await read
+    await hass.async_block_till_done()
+
+    assert hass.config_entries.flow.async_progress() == []
+
+
+async def test_a_hub_that_stops_reporting_a_name_keeps_its_device_name(hass):
+    """A snapshot taken mid-adoption can be short of one. That is not a rename."""
+    console = FakeConsole(hub_json())
+    entry = await setup_integration(hass, console)
+    named = [device.name for device in hub_devices(hass, entry)]
+
+    console.payloads[0]["name"] = None
+    await poll(hass, entry)
+
+    assert [device.name for device in hub_devices(hass, entry)] == named

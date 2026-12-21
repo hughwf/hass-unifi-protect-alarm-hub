@@ -18,6 +18,7 @@ from custom_components.unifi_protect_alarm_hub.api import (
     AlarmHubApiClient,
     AlarmHubAuthError,
     AlarmHubConnectionError,
+    alarm_hub_event_frame,
     alarm_hub_frame,
     ws_close_reason,
 )
@@ -817,3 +818,273 @@ async def test_a_snapshot_is_logged_for_the_same_reason(caplog):
         await client.async_get_alarm_hubs()
 
     assert "ah1" in caplog.text
+
+
+# Captured from Protect 7.4.119, ids shortened. A door on a wired input, and the
+# shape uiprotect recorded for an input that has a camera linked to it.
+_HUB_EVENT = (
+    '{"item":{"id":"e1","modelKey":"event","type":"alarmHubEntryOpened",'
+    '"start":1797800954243,"end":1797800954243,"device":"hub1","metadata":'
+    '{"pin":{"text":"3"},"status":{"text":"alarm"},"deviceId":{"text":"hub1"},'
+    '"deviceName":{"text":"Back Door"}}},"type":"add"}'
+)
+_HUB_EVENT_LINKED_CAMERA = (
+    '{"type":"add","item":{"id":"e2","modelKey":"event","type":'
+    '"alarmHubMotion","device":"camera1","metadata":{"deviceId":{"text":"hub1"}}}}'
+)
+_CAMERA_EVENT = (
+    '{"type":"add","item":{"id":"e3","modelKey":"event","type":"motion",'
+    '"start":1797799895903,"device":"camera1"}}'
+)
+
+
+_HUB_EVENT_BAD_DEVICE_ID = (
+    '{"type":"add","item":{"modelKey":"event","type":"alarmHubMotion",'
+    '"device":"hub1","metadata":{"deviceId":{"text":null}}}}'
+)
+
+
+_HUB_EVENT_CLOSED_UPDATE = (
+    _HUB_EVENT.replace("alarmHubEntryOpened", "alarmHubEntryClosed")
+    .replace('"alarm"', '"normal"')
+    .replace('"type":"add"', '"type":"update"')
+)
+
+
+def _routed(frame):
+    """The part of an events frame the coordinator routes like a devices frame."""
+    return {k: v for k, v in frame.items() if k != "event"}
+
+
+def test_an_alarm_hub_event_carries_what_the_console_said_for_the_bus():
+    assert alarm_hub_event_frame(_HUB_EVENT)["event"] == {
+        "id": "e1",
+        "new": True,
+        "type": "alarmHubEntryOpened",
+        "hub_id": "hub1",
+        "pin": 3,
+        "status": "alarm",
+    }
+    assert alarm_hub_event_frame(_HUB_EVENT_CLOSED_UPDATE)["event"]["new"] is False
+
+
+def test_a_new_alarm_hub_event_becomes_a_delta_for_its_input():
+    assert _routed(alarm_hub_event_frame(_HUB_EVENT)) == {
+        "type": "update",
+        "item": {
+            "id": "hub1",
+            "modelKey": "linkstation",
+            "alarmHub": {"input": {"3": {"status": "alarm"}}},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # An update to an event already delivered: its status is old news by
+        # now, and applying it again would re-trip an input that has moved on.
+        _HUB_EVENT_CLOSED_UPDATE,
+        _HUB_EVENT_LINKED_CAMERA,
+        _HUB_EVENT_BAD_DEVICE_ID,
+        _HUB_EVENT_BAD_DEVICE_ID.replace("null", '""'),
+        _HUB_EVENT.replace('"3"', '"x"'),
+        _HUB_EVENT.replace("alarmHubEntryOpened", "alarmHubRelaySwitched"),
+        _HUB_EVENT.replace('{"text":"alarm"}', "7"),
+    ],
+)
+def test_an_event_that_names_no_input_is_a_bare_notification_for_its_hub(raw):
+    assert _routed(alarm_hub_event_frame(raw)) == {
+        "type": "update",
+        "item": {"id": "hub1", "modelKey": "linkstation"},
+    }
+
+
+def test_a_deeply_nested_frame_is_dropped_not_raised():
+    assert alarm_hub_event_frame("[" * 100_000) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _CAMERA_EVENT,
+        "not json",
+        "[]",
+        '{"item": {"modelKey": "event", "type": "alarmHubMotion"}}',
+        '{"item": {"modelKey": "linkstation", "id": "hub1"}}',
+    ],
+)
+def test_other_events_are_not_alarm_hub_notifications(raw):
+    assert alarm_hub_event_frame(raw) is None
+
+
+def kw_heartbeat(session):
+    return session.connect_calls[-1][1]["heartbeat"]
+
+
+async def test_subscribe_events_calls_back_only_for_alarm_hub_events():
+    session = _WSFakeSession([_text(_CAMERA_EVENT), _text(_HUB_EVENT)])
+
+    frames = []
+    connected = []
+    await _client(session).async_subscribe_events(
+        frames.append, lambda: connected.append(len(frames))
+    )
+
+    assert [f["item"]["id"] for f in frames] == ["hub1"]
+    assert connected == [0]
+    assert kw_heartbeat(session) == WS_HEARTBEAT
+    url, kw = session.connect_calls[-1]
+    assert url.endswith("/v1/subscribe/events")
+    assert kw["headers"]["X-API-KEY"] == "key"
+
+
+async def test_subscribe_events_maps_failures_to_connection_error():
+    session = _WSFakeSession([], exc=aiohttp.ClientConnectionError("boom"))
+    with pytest.raises(AlarmHubConnectionError):
+        await _client(session).async_subscribe_events(lambda f: None)
+
+
+async def test_subscribe_events_times_out_a_handshake_that_never_finishes(
+    monkeypatch,
+):
+    monkeypatch.setattr(api, "WS_CONNECT_TIMEOUT", 0.01)
+    async with asyncio.timeout(5):
+        with pytest.raises(AlarmHubConnectionError):
+            await _client(_HangingWSSession()).async_subscribe_events(lambda _f: None)
+
+
+async def test_the_events_connect_deadline_stops_at_the_open_socket(monkeypatch):
+    """Left armed, it would drop every events subscription ten seconds in."""
+    monkeypatch.setattr(api, "WS_CONNECT_TIMEOUT", 0)
+    await _client(_SlowReadSession()).async_subscribe_events(lambda _f: None)
+
+
+async def test_subscribe_events_maps_a_closed_session_to_connection_error():
+    session = _WSFakeSession([], exc=RuntimeError("Session is closed"))
+    with pytest.raises(AlarmHubConnectionError):
+        await _client(session).async_subscribe_events(lambda _f: None)
+
+
+def test_an_alarm_hub_type_on_something_other_than_an_event_is_ignored():
+    raw = _HUB_EVENT.replace('"modelKey":"event"', '"modelKey":"camera"')
+    assert alarm_hub_event_frame(raw) is None
+
+
+# --- async_fire_webhook() ---
+
+
+async def test_fire_webhook_posts_to_the_alarm_manager_endpoint():
+    session = _FakeSession(_FakeResp(200))
+    await _client(session).async_fire_webhook("abc123")
+    method, url, kw = session.calls[-1]
+    assert method == "POST"
+    assert url.endswith("/v1/alarm-manager/webhook/abc123")
+    assert kw["headers"]["X-API-KEY"] == "key"
+
+
+async def test_fire_webhook_quotes_a_user_typed_id():
+    """The id is typed into a form and lands in a URL path. A ``/`` or ``?`` in
+    it must not be able to address another endpoint with the API key."""
+    session = _FakeSession(_FakeResp(200))
+    await _client(session).async_fire_webhook("a/b?c#d")
+    url = session.calls[-1][1]
+    assert url.endswith("/v1/alarm-manager/webhook/a%2Fb%3Fc%23d")
+
+
+async def test_fire_webhook_succeeds_on_a_2xx_with_an_unparseable_body():
+    """The alarm has already fired by the time the body is read."""
+    exc = aiohttp.ContentTypeError(
+        _request_info(), (), status=200, message="unexpected mimetype"
+    )
+    await _client(_FakeSession(_FakeResp(200, json_exc=exc))).async_fire_webhook("x")
+
+
+async def test_fire_webhook_still_reports_a_refusal():
+    with pytest.raises(AlarmHubAuthError):
+        await _client(_FakeSession(_FakeResp(401))).async_fire_webhook("x")
+    # An unknown Trigger ID is a 404: it must fail, not look like an armed hub.
+    with pytest.raises(AlarmHubConnectionError) as refused:
+        await _client(_FakeSession(_FakeResp(404))).async_fire_webhook("x")
+    assert refused.value.status == 404
+
+
+async def test_no_answer_carries_no_status():
+    """What tells "the console said no" from "the outcome is unknown"."""
+    with pytest.raises(AlarmHubConnectionError) as unanswered:
+        await _client(_FakeSession(exc=TimeoutError())).async_fire_webhook("x")
+    assert unanswered.value.status is None
+
+
+async def test_a_redirect_is_refused_not_followed():
+    """Followed, a redirected POST becomes a GET of some other page, takes the
+    API key with it, and comes back 200 -- a command that looks like it worked."""
+    session = _FakeSession(_FakeResp(302))
+    with pytest.raises(AlarmHubConnectionError) as redirected:
+        await _client(session).async_fire_webhook("x")
+    assert redirected.value.status == 302
+    assert session.calls[-1][2]["allow_redirects"] is False
+
+
+async def test_reads_are_requested_as_they_always_were():
+    """Refusing redirects is for the webhook alone; nothing changes for the
+    requests every existing install already makes."""
+    session = _FakeSession(_FakeResp(200, []))
+    await _client(session).async_get_alarm_hubs()
+    assert "allow_redirects" not in session.calls[-1][2]
+
+
+@pytest.mark.parametrize("pin", ["9" * 5000, "12345", "\u0663", "-1", "3.0"])
+def test_a_pin_that_is_not_a_small_number_is_not_read_as_one(pin):
+    """``int`` raises on a long enough run of digits, and that ended the socket."""
+    frame = alarm_hub_event_frame(_HUB_EVENT.replace('"3"', f'"{pin}"'))
+
+    assert "alarmHub" not in frame["item"]
+    assert frame["event"]["pin"] is None
+
+
+def test_a_devices_frame_too_deep_to_parse_is_dropped_not_raised():
+    assert alarm_hub_frame("[" * 100_000) is None
+
+
+async def test_a_frame_too_deep_to_parse_does_not_end_the_subscription(caplog):
+    """With debug logging on, every frame is parsed once more for the log."""
+    session = _WSFakeSession([_text("[" * 100_000), _text(_HUB_EVENT)])
+    frames = []
+
+    with caplog.at_level(logging.DEBUG, logger=api.__name__):
+        await _client(session).async_subscribe_events(frames.append)
+
+    assert len(frames) == 1
+
+
+async def test_a_refusal_by_close_code_is_asked_again_after_an_hour(freezer):
+    """A console that is still starting can close with 4500.
+
+    That is not a feed it does not serve, and believing it for good left the
+    older feed in use until the integration was reloaded.
+    """
+    session = _WSFakeSession([_text('{"item": {"modelKey": "linkstation"}}')])
+    real_connect = session.ws_connect
+
+    def ws_connect(url, **kw):
+        if "/subscribe/updates" in url:
+            session.connect_calls.append((url, kw))
+            return _FakeWS([], close_code=4500)
+        return real_connect(url, **kw)
+
+    session.ws_connect = ws_connect
+    client = _client(session)
+
+    await client.async_subscribe_devices(lambda _f: None)
+    await client.async_subscribe_devices(lambda _f: None)
+    freezer.tick(3601)
+    await client.async_subscribe_devices(lambda _f: None)
+
+    assert [url.rsplit("/", 1)[-1] for url, _ in session.connect_calls] == [
+        "updates?modelKeys=linkStation",
+        "devices",
+        "devices",
+        "updates?modelKeys=linkStation",
+        "devices",
+    ]

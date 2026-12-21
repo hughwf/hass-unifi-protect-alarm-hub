@@ -35,18 +35,26 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import logic
+from .api import REQUEST_TIMEOUT
 from .const import DOMAIN, MANUFACTURER, MODEL, SCAN_INTERVAL
 from .coordinator import AlarmHubCoordinator
 from .models import AlarmHub
 
 _LOGGER = logging.getLogger(__name__)
 
-# How long a delivered update stands in for a successful poll: the poll interval
-# itself. Any longer and a push would hold entities available past the point a
-# working poll would already have refreshed them -- the stale-but-available state
-# the coordinator stopped writing ``last_update_success`` to avoid. Any shorter
-# and an ordinary REST hiccup would blink every entity out between pushes.
-PUSH_FRESHNESS_WINDOW = SCAN_INTERVAL.total_seconds()
+# How long a delivered update stands in for a successful poll: two polls, each
+# with the time a request may take. Much longer and a push would hold entities
+# available well past the point a working poll would have refreshed them -- the
+# stale-but-available state the coordinator stopped writing
+# ``last_update_success`` to avoid. Any shorter and a single failed poll would
+# blink every entity out, and at a 30-second interval that is often enough to
+# fire the automations watching them. The request time is counted because the
+# next poll is booked from when the last one ended: a poll that times out and
+# the slow one after it finish 80 seconds after the last good read, not 60. The
+# last five are slack, as Home Assistant starts each poll up to a second late.
+PUSH_FRESHNESS_WINDOW = (
+    2 * (SCAN_INTERVAL.total_seconds() + (REQUEST_TIMEOUT.total or 0)) + 5
+)
 
 # The config-entry states in which a platform may still be handed new entities.
 #
@@ -154,8 +162,8 @@ def async_migrate_hub_identity(
       unique_ids it implies. Both would raise -- ``DeviceIdentifierCollision``
       out of ``async_update_device`` and ValueError out of
       ``async_update_entity`` -- and both mean somebody else is already that
-      hub. All of it is planned before any of it is applied, so a refusal at
-      the last entity does not leave the row half-migrated.
+      hub. The entity ids are checked before anything is applied and the device
+      is moved first, so a refusal from either leaves the row as it was.
 
     Idempotent by construction rather than by a flag: it only ever moves an
     identity *off* a string that names no hardware and onto one that does, so
@@ -187,8 +195,6 @@ def async_migrate_hub_identity(
     new = logic.device_identifier(hub, hub_id)
     if new == old or not logic.names_hardware(new):
         return
-    if devices.async_get_device(identifiers={(DOMAIN, new)}) is not None:
-        return
 
     entities = er.async_get(hass)
     prefix = f"{old}_"
@@ -206,9 +212,28 @@ def async_migrate_hub_identity(
             return
         planned.append((item.entity_id, unique_id))
 
+    # The device first, so a refusal leaves nothing moved. Asking the registry
+    # beforehand who holds the identifier is the lookup Home Assistant
+    # deprecated (identifiers stopped being unique across config entries, and
+    # ``async_get_device`` goes in 2027.8), and its replacement is newer than
+    # the floor this integration supports. Letting the registry refuse is the
+    # one form every supported version agrees on.
+    try:
+        devices.async_update_device(row.id, new_identifiers={(DOMAIN, new)})
+    except dr.DeviceIdentifierCollisionError:
+        # Another config entry already has a device for this hub. Nothing here
+        # can say which of the two the user means to keep, so say so: left
+        # alone, this entry goes on to register the hub a second time.
+        _LOGGER.warning(
+            "Another config entry already holds a device for the alarm hub %r, so"
+            " the one recorded here as %r was left as it was. Remove the duplicate"
+            " UniFi Protect Alarm Hub entry and reload this one",
+            new,
+            old,
+        )
+        return
     for entity_id, unique_id in planned:
         entities.async_update_entity(entity_id, new_unique_id=unique_id)
-    devices.async_update_device(row.id, new_identifiers={(DOMAIN, new)})
     _LOGGER.info(
         "Re-filed the alarm hub recorded as %r under %r, with %d entity ids:"
         " the console had not read the hub's mac when this install was set up,"
@@ -287,6 +312,38 @@ def async_reconcile_on_update(
 
     entry.async_on_unload(coordinator.async_add_listener(_reconcile))
     _reconcile()
+
+
+@callback
+def async_sync_device_names(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: AlarmHubCoordinator,
+    devices: logic.HubDeviceIds,
+) -> None:
+    """Carry a hub renamed in Protect to its device, now and on every update.
+
+    A listener of the entry and not of an entity: an entity can be disabled,
+    and the rename then went with it. The rows are found through the entry,
+    because looking a device up by its identifier is the call Home Assistant
+    deprecated. A hub that reports no name leaves the device's alone: a
+    snapshot taken mid-adoption can be short of one, and that is not a rename.
+    """
+    registry = dr.async_get(hass)
+
+    @callback
+    def _sync() -> None:
+        for row in dr.async_entries_for_config_entry(registry, entry.entry_id):
+            for device_id in logic.own_identities(row.identifiers, DOMAIN):
+                found = devices.find(coordinator.data, device_id)
+                if found is None or not found[1].name:
+                    continue
+                name = logic.hub_device_name(found[1], device_id)
+                if row.name != name:
+                    registry.async_update_device(row.id, name=name)
+
+    entry.async_on_unload(coordinator.async_add_listener(_sync))
+    _sync()
 
 
 class AlarmHubBaseEntity(CoordinatorEntity[AlarmHubCoordinator]):
@@ -407,9 +464,21 @@ class AlarmHubBaseEntity(CoordinatorEntity[AlarmHubCoordinator]):
         hub = self.hub
         if hub is not None and hub is not self._delivered:
             self._delivered = hub
-            self._delivered_at = self.coordinator.hass.loop.time()
+            if self._vouched_for(self.coordinator.pushed_inputs):
+                self._delivered_at = self.coordinator.hass.loop.time()
         self._rearm_freshness_expiry()
         super()._handle_coordinator_update()
+
+    def _vouched_for(self, inputs: frozenset[int] | None) -> bool:
+        """Whether a delivery says anything about what this entity reads.
+
+        ``inputs`` is None for a read of the whole hub, and otherwise the inputs
+        a pushed change named. A door opening rebuilds the hub's object, but it
+        is no evidence of whether the hub is still armed, and on Protect 7.4 it
+        is the only thing pushed. Counting it kept the panel available on its
+        last reading for as long as doors kept moving while reads failed.
+        """
+        return inputs is None
 
     @callback
     def _rearm_freshness_expiry(self) -> None:
