@@ -12,7 +12,6 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import AlarmHubConfigEntry, logic
-from .const import DOMAIN
 from .coordinator import AlarmHubCoordinator
 from .entity import (
     AlarmHubBaseEntity,
@@ -232,7 +231,12 @@ class ConnectivityBinarySensor(AlarmHubBaseEntity, BinarySensorEntity):
         hub = self.hub
         if hub is not None and hub.name:
             registry = dr.async_get(self.hass)
-            device = registry.async_get_device(identifiers={(DOMAIN, self._device_id)})
+            entry = self.registry_entry
+            device = (
+                registry.async_get(entry.device_id)
+                if entry and entry.device_id
+                else None
+            )
             name = logic.hub_device_name(hub, self._device_id)
             if device is not None and device.name != name:
                 registry.async_update_device(device.id, name=name)
