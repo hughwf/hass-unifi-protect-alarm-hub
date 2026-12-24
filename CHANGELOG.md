@@ -1,11 +1,8 @@
 # Changelog
 
-## 0.4.0-rc2
+## 0.4.0
 
-A release candidate. `0.4.0-rc1` was the first build of
-[#8](https://github.com/hughwf/hass-unifi-protect-alarm-hub/pull/8) and was
-never published; rc2 differs from it in the tamper sensors, in two registry
-calls Home Assistant has deprecated, and in the fixes from a last review round.
+The same code as `0.4.0-rc2`.
 
 Upgrading from 0.3.x needs no changes: entity ids and unique ids are the same.
 - If you are on the `0.3.1-rc1` pre-release, move to this one. Its attempt at
