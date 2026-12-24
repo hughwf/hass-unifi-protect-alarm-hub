@@ -12,11 +12,11 @@ integration API** directly over its own small HTTP client, with no `uiprotect`
 dependency. It therefore runs side by side with the official UniFi Protect
 integration without any shared-library version conflict.
 
-> **0.4.0 is a release candidate.** It runs against real alarm hubs on Protect
-> 7.4, and the fix for
-> [#5](https://github.com/hughwf/hass-unifi-protect-alarm-hub/issues/5) has been
-> confirmed on a second install. See [Status](#status) for what has not been
-> seen on real hardware yet. Please file issues with debug logs.
+> **0.4.0 fixes zones not updating on Protect 7.4**
+> ([#5](https://github.com/hughwf/hass-unifi-protect-alarm-hub/issues/5)). It
+> runs against real alarm hubs, and two other users have confirmed the fix. See
+> [Status](#status) for what has not been seen on real hardware yet. Please file
+> issues with debug logs.
 
 ## Requirements
 - Home Assistant **2025.11 or newer**. Earlier versions cannot run this: the
@@ -255,11 +255,10 @@ alarm panel, which is removed when you clear every Trigger ID.
   the order the console lists them the first time they are seen.
 
 ## Status
-0.4.0 is a release candidate. It runs in a house with two alarm hubs on Protect
-7.4.119, and the fix for #5 has been confirmed on a second install. The test
-suite runs against mocked consoles on Home Assistant 2025.11, 2026.2 and
-2026.10, including upgrades replayed from the registries earlier releases
-actually wrote.
+0.4.0 runs in a house with two alarm hubs on Protect 7.4.119, and two other
+users have confirmed the fix for #5. The test suite runs against mocked consoles
+on Home Assistant 2025.11, 2026.2 and 2026.10, including upgrades replayed from
+the registries earlier releases actually wrote.
 
 Not yet seen on real hardware:
 - Glass-break, smoke, panic-button, relay and battery events. They are fired on
